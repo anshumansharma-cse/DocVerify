@@ -1,0 +1,16 @@
+[project]
+name = "docverify"
+version = "1.0.0"
+description = "Automated document validation using semantic classification and database-driven rules"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.167.0",
+    "pypdf>=7.3.1",
+    "python-docx>=1.2.0",
+    "requests>=2.34.2",
+    "sentence-transformers>=6.3.0",
+    "shortuuid>=1.0.13",
+    "sqlmodel>=0.0.50",
+    "streamlit>=1.68.0",
+]
