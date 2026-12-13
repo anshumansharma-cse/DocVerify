@@ -1,5 +1,7 @@
-# DB file
-
+# Trash DB file
+"""
+This is a file created just for experimenting with SQLModel, no actual DB implementation in the project
+"""
 
 # Printing Tables
 from rich.console import Console
