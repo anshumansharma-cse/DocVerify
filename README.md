@@ -160,4 +160,113 @@ DOCVERIFY uses the `sentence-transformers/all-MiniLM-L6-v2` embedding model for 
 The classification process considers:
 
 - **Content Similarity:** Compares extracted document text with category descriptions.
-- **
+- **Filename Hints:** Uses filename patterns as supporting classification signals.
+- **Keyword Matching:** Identifies category-specific terms within extracted text.
+
+The classification service calculates similarity scores using cosine similarity and combines the available signals to rank potential document categories.
+
+The highest-ranked category is considered the predicted category, subject to the configured classification threshold.
+
+**Note:** Similarity scores are not calibrated probabilities or guarantees of classification accuracy. Classification thresholds are experimental and may require further evaluation using labelled documents.
+
+---
+
+## 💻 Installation & Setup
+
+### Prerequisites
+
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/)
+- Git
+
+### 1. Clone the repository
+
+```bash
+git clone YOUR_REPOSITORY_URL
+cd DOCVERIFY
+```
+
+### 2. Install dependencies
+
+```bash
+uv sync
+```
+
+### 3. Start the FastAPI backend
+
+```bash
+uv run uvicorn main:app --reload
+```
+
+The backend will be available at:
+
+`http://127.0.0.1:8000`
+
+### 4. Start the Streamlit frontend
+
+Open another terminal in the project directory:
+
+```bash
+uv run python -m streamlit run frontend.py
+```
+
+The dashboard will be available at:
+
+`http://localhost:8501`
+
+---
+
+## 📊 Validation Results
+
+| Decision | Meaning |
+|---|---|
+| `matched` | Document category and extension accepted |
+| `needs_review` | Classification is uncertain or requires manual verification |
+| `invalid` | Document does not satisfy the configured validation rules |
+| `processing_failed` | An unexpected error occurred during validation |
+
+The dashboard displays validation counts, recent activity, detected categories, semantic similarity scores, and validation reasons.
+
+---
+
+## ⚠️ Current Limitations
+
+DOCVERIFY is currently an MVP focused on content-based semantic classification and file-format validation.
+
+- Only PDF and DOCX text extraction is supported.
+- Scanned PDFs and image files are not yet supported through OCR.
+- Classification depends on extracted text quality and the configured category descriptions.
+- Similarity scores are cosine similarity values, not calibrated probabilities.
+- The system does not verify document authenticity or independently establish the correctness of the information contained in documents.
+- Uploaded documents and the SQLite database are currently stored locally.
+
+A `matched` result indicates that the document passed the implemented classification and configured extension checks. It does not establish the authenticity or correctness of the document's contents.
+
+---
+
+## 🔮 Future Scope
+
+- OCR integration for scanned PDFs and image documents.
+- Improved multilingual document extraction.
+- Configurable semantic classification thresholds.
+- More advanced content-based validation rules.
+- Detailed downloadable validation reports.
+- Authentication and role-based access control.
+- Cloud deployment and persistent scalable storage.
+- Evaluation using labelled datasets and classification performance metrics.
+
+---
+
+## 👨‍💻 Author
+
+**Anshuman Sharma**
+
+B.Tech — Computer Science and Engineering
+
+GitHub: [anshumanshrma-cse](https://github.com/anshumansharma-cse)
+
+Developed as a practical project exploring Python backend engineering, NLP-based semantic matching, database-driven automation, and document validation.
+
+---
+
+**DOCVERIFY — Making document validation smarter and more automated.**
