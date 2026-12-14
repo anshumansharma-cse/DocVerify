@@ -1,326 +1,316 @@
+"""
+Semantic filename classification for DocVerify.
+
+IMPORTANT:
+- Uses filename/title only.
+- Does NOT read PDF, DOCX, or other file contents.
+- Only considers categories configured in the Requirements table.
+"""
 
 import re
 from functools import lru_cache
 from pathlib import Path
 
 from sentence_transformers import SentenceTransformer, util
-from sqlmodel import Session, select
-
-from database import engine
-from models import Requirement
 
 
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
-THRESHOLD = 0.35
+# These are similarity thresholds, NOT probabilities.
+SIMILARITY_THRESHOLD = 0.40
 AMBIGUITY_MARGIN = 0.05
 
-# NOC is intentionally excluded.
-# NOC classification is handled exclusively by filename matching.
-CATEGORY_DESCRIPTIONS = {
-    "Resume": (
-        "A professional curriculum vitae or resume describing "
-        "a candidate's education, technical skills, projects, "
-        "professional experience, internships and achievements."
-    ),
-    "Academic Transcript": (
-        "An official university academic transcript listing courses, "
-        "subjects, semester-wise grades, credits and CGPA."
-    ),
-    "Marksheet": (
-        "An examination marksheet showing subject-wise marks, "
-        "grades, percentage and examination results."
-    ),
-    "Degree / Provisional Certificate": (
-        "An official university degree or provisional certificate "
-        "confirming completion of an academic programme."
-    ),
-    "Identity Proof": (
-        "An identity document containing a person's name, photograph, "
-        "date of birth, address or government identification details."
-    ),
-    "Experience / Internship Certificate": (
-        "An official employment experience or internship certificate "
-        "confirming an individual's role, organisation, duration "
-        "and responsibilities."
-    ),
-}
 
-CATEGORY_KEYWORDS = {
+# Descriptions represent the meaning and common filename variants
+# of each document category.
+#
+# Keep these descriptions specific. Avoid assigning ambiguous terms
+# such as "leaving document" to a category without stronger evidence.
+CATEGORY_DESCRIPTIONS = {
     "Resume": [
-        "professional summary",
-        "career objective",
-        "technical skills",
-        "work experience",
-        "education",
-        "projects",
-        "internship",
-        "programming languages",
-        "professional experience",
-        "linkedin",
-        "github",
+        "resume",
+        "curriculum vitae",
+        "CV",
+        "professional profile",
+        "job applicant work history and qualifications",
+        "candidate profile for a job application",
     ],
+
+    "NOC": [
+        "No Objection Certificate",
+        "NOC",
+        "no objection letter",
+        "certificate stating that an organisation has no objection",
+        "official permission or no objection document",
+        "employer no objection certificate",
+        "college no objection certificate",
+        "university no objection certificate",
+        "permission letter issued by an organisation",
+    ],
+
     "Academic Transcript": [
         "academic transcript",
-        "semester wise grades",
-        "course credits",
-        "cumulative grade point average",
-        "grade point average",
-        "transcript of records",
+        "university transcript",
+        "college transcript",
+        "official record of academic courses and grades",
+        "semester-wise academic record",
+        "consolidated transcript of examination results",
+        "statement of academic grades across semesters",
     ],
+
     "Marksheet": [
         "marksheet",
-        "statement of marks",
-        "subject wise marks",
-        "total marks obtained",
-        "examination results",
-        "percentage obtained",
+        "mark sheet",
+        "examination marksheet",
+        "exam result card",
+        "result sheet",
+        "grade sheet",
+        "subject-wise marks and grades",
+        "school or college examination scorecard",
+        "statement of marks for an examination",
     ],
+
     "Degree / Provisional Certificate": [
         "degree certificate",
+        "provisional degree certificate",
         "provisional certificate",
-        "degree awarded",
-        "successfully completed the degree",
-        "bachelor of technology",
+        "graduation certificate",
+        "university degree award certificate",
+        "certificate confirming completion of a degree",
     ],
+
     "Identity Proof": [
-        "identity card",
-        "date of birth",
-        "government of india",
-        "identification number",
-        "permanent account number",
+        "identity proof",
+        "identity document",
+        "government identity card",
+        "Aadhaar card",
+        "PAN card",
+        "passport",
+        "voter identity card",
+        "driving licence",
+        "government-issued proof of identity",
     ],
+
     "Experience / Internship Certificate": [
-        "internship completion certificate",
-        "certificate of experience",
+        "experience certificate",
+        "work experience certificate",
         "employment certificate",
-        "worked as",
-        "tenure of employment",
+        "employment verification letter",
+        "internship certificate",
+        "internship completion certificate",
+        "internship experience letter",
+        "work experience letter",
+        "relieving letter from an employer",
+        "certificate confirming completion of an internship",
+        "letter confirming an employee's period of service",
     ],
 }
-
-
-def normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").casefold()).strip()
-
-
-def split_into_chunks(
-    text: str,
-    chunk_size: int = 180,
-    overlap: int = 40,
-) -> list[str]:
-    words = text.split()
-
-    if not words:
-        return []
-
-    step = chunk_size - overlap
-
-    if step <= 0:
-        raise ValueError("chunk_size must be greater than overlap")
-
-    return [
-        " ".join(words[i:i + chunk_size])
-        for i in range(0, len(words), step)
-    ]
 
 
 @lru_cache(maxsize=1)
 def get_model():
-    """Load the embedding model only when semantic matching is needed."""
+    """Load the sentence-transformer model once."""
     return SentenceTransformer(MODEL_NAME)
 
 
-def match_document(
-    extracted_text: str,
-    filename: str = "",
-    requirement_names: list[str] | None = None,
-) -> dict:
+@lru_cache(maxsize=32)
+def get_category_embeddings(category_names: tuple):
     """
-    Classify extracted document text against configured requirements.
+    Generate and cache category-description embeddings.
 
-    NOC is deliberately excluded from semantic classification.
-
-    Returns similarity scores and a suggested category.
+    Only categories supplied by the database are included.
     """
-
-    content = normalize_text(extracted_text)
-
-    filename_text = normalize_text(
-        Path(filename).stem.replace("_", " ").replace("-", " ")
-    )
-
-    if not content:
-        return {
-            "detected_type": None,
-            "suggested_type": None,
-            "decision": "needs_review",
-            "best_similarity": 0.0,
-            "matches": [],
-            "match_method": "semantic",
-            "ambiguous": False,
-            "reason": "No extractable document text.",
-        }
-
-    # Fetch requirements only if the caller did not provide them.
-    if requirement_names is None:
-        with Session(engine) as session:
-            requirements = session.exec(
-                select(Requirement)
-            ).all()
-
-            requirement_names = [
-                requirement.name for requirement in requirements
-            ]
-
-    # Exclude NOC regardless of database configuration.
-    categories = [
-        name for name in requirement_names
-        if name.casefold() != "noc"
-    ]
-
-    if not categories:
-        return {
-            "detected_type": None,
-            "suggested_type": None,
-            "decision": "needs_review",
-            "best_similarity": 0.0,
-            "matches": [],
-            "match_method": "semantic",
-            "ambiguous": False,
-            "reason": "No semantic classification categories configured.",
-        }
-
-    chunks = split_into_chunks(content)
-
-    if not chunks:
-        return {
-            "detected_type": None,
-            "suggested_type": None,
-            "decision": "needs_review",
-            "best_similarity": 0.0,
-            "matches": [],
-            "match_method": "semantic",
-            "ambiguous": False,
-            "reason": "Document text could not be processed.",
-        }
 
     model = get_model()
 
-    chunk_embeddings = model.encode(
-        chunks,
+    category_data = []
+
+    for category in category_names:
+        descriptions = CATEGORY_DESCRIPTIONS.get(
+            category,
+            [category],
+        )
+
+        category_data.append({
+            "name": category,
+            "descriptions": descriptions,
+        })
+
+    all_descriptions = [
+        description
+        for item in category_data
+        for description in item["descriptions"]
+    ]
+
+    embeddings = model.encode(
+        all_descriptions,
         convert_to_tensor=True,
         normalize_embeddings=True,
     )
 
-    filename_embedding = None
+    return category_data, embeddings
 
-    if filename_text:
-        filename_embedding = model.encode(
-            filename_text,
-            convert_to_tensor=True,
-            normalize_embeddings=True,
+
+def normalize_filename_title(filename: str) -> str:
+    """
+    Remove the extension and normalize separators/punctuation.
+
+    This changes only the filename string. It does not inspect file content.
+    """
+
+    title = Path(filename).stem
+    title = re.sub(r"[_\-]+", " ", title)
+    title = re.sub(r"[^\w\s]", " ", title)
+    title = re.sub(r"\s+", " ", title)
+
+    return title.strip()
+
+
+def _empty_result(reason: str) -> dict:
+    """Return a consistent needs_review result."""
+    return {
+        "detected_type": None,
+        "suggested_type": None,
+        "best_similarity": None,
+        "decision": "needs_review",
+        "matches": [],
+        "reason": reason,
+    }
+
+
+def match_filename_semantically(
+    filename: str,
+    requirement_names: list[str],
+) -> dict:
+    """
+    Classify a filename using semantic similarity.
+
+    Args:
+        filename:
+            Original uploaded filename.
+
+        requirement_names:
+            Category names retrieved from the Requirements table.
+
+    Returns:
+        Dictionary containing the suggested category, similarity
+        score, decision, and ranked category matches.
+    """
+
+    # 1. Normalize the filename. Only its stem is analysed.
+    filename_title = normalize_filename_title(filename)
+
+    if not filename_title:
+        return _empty_result("Filename is empty.")
+
+    if not requirement_names:
+        return _empty_result("No document categories are configured.")
+
+    # 2. Remove duplicate category names while preserving order.
+    categories = tuple(dict.fromkeys(
+        name.strip()
+        for name in requirement_names
+        if isinstance(name, str) and name.strip()
+    ))
+
+    if not categories:
+        return _empty_result(
+            "No valid document categories are configured."
         )
 
+    # 3. Encode the filename and configured category descriptions.
+    model = get_model()
+
+    category_data, description_embeddings = (
+        get_category_embeddings(categories)
+    )
+
+    filename_embedding = model.encode(
+        filename_title,
+        convert_to_tensor=True,
+        normalize_embeddings=True,
+    )
+
+    # 4. Compare the filename against every category description.
+    similarities = util.cos_sim(
+        filename_embedding,
+        description_embeddings,
+    )[0]
+
+    # 5. Keep the highest similarity for each category.
     results = []
+    position = 0
 
-    for category in categories:
-        description = CATEGORY_DESCRIPTIONS.get(
-            category,
-            category,
-        )
+    for item in category_data:
+        description_count = len(item["descriptions"])
 
-        category_embedding = model.encode(
-            description,
-            convert_to_tensor=True,
-            normalize_embeddings=True,
-        )
-
-        content_scores = util.cos_sim(
-            category_embedding,
-            chunk_embeddings,
-        )[0]
-
-        content_score = float(content_scores.max())
-
-        filename_score = 0.0
-
-        if filename_embedding is not None:
-            filename_score = float(
-                util.cos_sim(
-                    category_embedding,
-                    filename_embedding,
-                )[0][0]
-            )
-
-        keywords = CATEGORY_KEYWORDS.get(category, [])
-
-        matched_keywords = [
-            keyword for keyword in keywords
-            if keyword in content
+        category_scores = similarities[
+            position:position + description_count
         ]
 
-        keyword_score = (
-            len(matched_keywords) / len(keywords)
-            if keywords else 0.0
-        )
-
-        final_score = (
-            0.75 * content_score
-            + 0.10 * max(filename_score, 0)
-            + 0.15 * keyword_score
-        )
+        best_score = float(category_scores.max().item())
 
         results.append({
-            "requirement": category,
-            "similarity": round(final_score, 4),
-            "content_similarity": round(content_score, 4),
-            "filename_similarity": round(filename_score, 4),
-            "keyword_score": round(keyword_score, 4),
-            "keyword_hits": len(matched_keywords),
-            "matched_keywords": matched_keywords,
-            "threshold": THRESHOLD,
+            "category": item["name"],
+            "similarity": round(best_score, 4),
         })
 
+        position += description_count
+
+    # 6. Highest-scoring category first.
     results.sort(
         key=lambda item: item["similarity"],
         reverse=True,
     )
 
     best_match = results[0]
-    second_match = results[1] if len(results) > 1 else None
-
-    suggested_type = best_match["requirement"]
+    best_category = best_match["category"]
     best_score = best_match["similarity"]
 
-    ambiguous = (
-        second_match is not None
-        and second_match["similarity"] >= THRESHOLD
-        and best_score - second_match["similarity"] < AMBIGUITY_MARGIN
+    second_score = (
+        results[1]["similarity"]
+        if len(results) > 1
+        else 0.0
     )
 
-    if ambiguous:
-        decision = "needs_review"
-        reason = "Multiple document categories have similar scores."
+    margin = best_score - second_score
 
-    elif best_score < THRESHOLD:
-        decision = "needs_review"
-        reason = "No category crossed the similarity threshold."
+    # 7. Weak match: do not force a category.
+    if best_score < SIMILARITY_THRESHOLD:
+        return {
+            "detected_type": None,
+            "suggested_type": best_category,
+            "best_similarity": best_score,
+            "decision": "needs_review",
+            "matches": results[:3],
+            "reason": (
+                "Filename semantic similarity is below "
+                "the required threshold."
+            ),
+        }
 
-    else:
-        decision = "matched"
-        reason = "Document category identified through semantic matching."
+    # 8. Close competing matches: require manual review.
+    if margin < AMBIGUITY_MARGIN:
+        return {
+            "detected_type": None,
+            "suggested_type": best_category,
+            "best_similarity": best_score,
+            "decision": "needs_review",
+            "matches": results[:3],
+            "reason": (
+                "Multiple document categories have similar "
+                "filename similarity scores."
+            ),
+        }
 
-
+    # 9. Strong enough and sufficiently distinct match.
     return {
-        "detected_type": (
-            suggested_type if decision == "matched" else None
-        ),
-        "suggested_type": suggested_type,
-        "decision": decision,
+        "detected_type": best_category,
+        "suggested_type": best_category,
         "best_similarity": best_score,
-        "matches": results,
-        "match_method": "semantic",
-        "ambiguous": ambiguous,
-        "reason": reason,
+        "decision": "matched",
+        "matches": results[:3],
+        "reason": (
+            "Category identified through semantic filename matching."
+        ),
     }

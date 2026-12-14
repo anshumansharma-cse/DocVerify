@@ -7,9 +7,10 @@ from sqlmodel import Session, select
 
 from database import engine
 from models import UploadedFile, ValResult, Requirement
+
 from services.filename_match import match_filename
-from services.document_reader import read_document
-from services.semantic_match import match_document
+from services.semantic_match import match_filename_semantically
+
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +27,9 @@ def get_allowed_extensions(requirement: Requirement) -> list[str]:
             return []
 
         return [
-            (
-                str(ext).casefold().strip()
-                if str(ext).strip().startswith(".")
-                else f".{str(ext).casefold().strip()}"
-            )
-            for ext in extensions
-            if str(ext).strip()
+            ext if ext.startswith(".") else f".{ext}"
+            for item in extensions
+            if (ext := str(item).casefold().strip())
         ]
 
     except (json.JSONDecodeError, TypeError):
@@ -47,7 +44,7 @@ def find_requirement(
     requirements: list[Requirement],
     category: str,
 ) -> Requirement | None:
-    """Find a checklist requirement without case sensitivity."""
+    """Find a checklist category without case sensitivity."""
 
     return next(
         (
@@ -60,20 +57,23 @@ def find_requirement(
 
 def validate_uploaded_file(file_id: str, file_path: str):
     """
-    Hybrid document validation.
+    Hybrid filename validation.
 
     1. Check file integrity.
-    2. Attempt deterministic filename matching.
-    3. If filename matching is inconclusive, use semantic matching.
-    4. Validate the extension against the detected category.
+    2. Attempt rule-based filename matching.
+    3. If inconclusive, attempt semantic filename matching.
+    4. Validate the identified category's allowed extension.
     5. Save the validation result.
 
-    NOC is handled exclusively through filename matching.
+    This stage uses filenames only.
+    Document contents are NOT read or extracted.
     """
 
     logger.info("Starting validation: %s", file_id)
 
     with Session(engine) as session:
+
+        db_file = None
 
         try:
             # 1. Fetch uploaded file record.
@@ -98,29 +98,31 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
             detected_type = None
             suggested_type = None
-            matched_alias = None
 
-            confidence = None
+            matched_alias = None
             validation_method = None
 
-            allowed_extensions = []
+            similarity = None
             matches = []
-            document_metadata = None
+            allowed_extensions = []
 
             decision = "needs_review"
             reason = ""
 
             # 2. File integrity checks.
             if not path.is_file():
+
                 decision = "invalid"
                 reason = "Uploaded file is missing."
 
             elif path.stat().st_size == 0:
+
                 decision = "invalid"
                 reason = "Uploaded file is empty."
 
             else:
-                # 3. Fetch configured checklist requirements.
+
+                # 3. Fetch configured checklist categories.
                 requirements = session.exec(
                     select(Requirement)
                 ).all()
@@ -130,7 +132,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                     for requirement in requirements
                 ]
 
-                # 4. Deterministic filename matching first.
+                # 4. First attempt: rule-based filename matching.
                 detected_type, matched_alias = match_filename(
                     db_file.original_filename,
                     requirement_names,
@@ -138,115 +140,177 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
                 if detected_type is not None:
 
-                    validation_method = "filename"
+                    validation_method = "filename_rules"
                     suggested_type = detected_type
 
+                    # FIX: A successful rule match is a confirmed match.
+                    decision = "matched"
+
+                    reason = (
+                        f"Filename matched {detected_type} "
+                        f"using the term '{matched_alias}'."
+                    )
+
                     logger.info(
-                        "Filename matched %s for file %s",
+                        "Rule-based filename match: %s for %s",
                         detected_type,
                         file_id,
                     )
 
                 else:
-                    # 5. Filename inconclusive: semantic fallback.
+
+                    # 5. Fallback: semantic filename matching.
                     logger.info(
-                        "Filename inconclusive; trying semantic "
-                        "matching for file %s",
+                        "Rule-based matching inconclusive. "
+                        "Trying semantic filename matching: %s",
                         file_id,
                     )
 
+                    validation_method = "filename_semantic"
+
                     try:
-                        document_metadata = read_document(
-                            str(path)
-                        )
-
-                    except (FileNotFoundError, ValueError, OSError) as exc:
-                        document_metadata = None
-                        reason = (
-                            f"Document text extraction unavailable: {exc}"
-                        )
-
-                    if document_metadata is not None:
-                        semantic_result = match_document(
-                            extracted_text=document_metadata["text"],
+                        semantic_result = match_filename_semantically(
                             filename=db_file.original_filename,
                             requirement_names=requirement_names,
                         )
 
-                        validation_method = "semantic"
+                        detected_type = semantic_result.get(
+                            "detected_type"
+                        )
 
-                        detected_type = semantic_result["detected_type"]
-                        suggested_type = semantic_result["suggested_type"]
+                        suggested_type = semantic_result.get(
+                            "suggested_type"
+                        )
 
-                        confidence = semantic_result["best_similarity"]
-                        matches = semantic_result["matches"]
+                        similarity = semantic_result.get(
+                            "best_similarity"
+                        )
 
-                        decision = semantic_result["decision"]
-                        reason = semantic_result["reason"]
+                        matches = semantic_result.get(
+                            "matches", []
+                        )
 
-                # 6. Validate category-specific extension.
-                category_to_validate = (
-                    detected_type
-                    if detected_type is not None
-                    else suggested_type
-                )
+                        decision = semantic_result.get(
+                            "decision",
+                            "needs_review",
+                        )
 
-                if category_to_validate is not None:
+                        reason = semantic_result.get(
+                            "reason",
+                            "Semantic filename matching completed.",
+                        )
+
+                    except Exception as exc:
+
+                        logger.exception(
+                            "Semantic filename matching failed for %s",
+                            file_id,
+                        )
+
+                        detected_type = None
+                        decision = "needs_review"
+
+                        reason = (
+                            "Semantic filename matching could not "
+                            f"be completed: {exc}"
+                        )
+
+                # 6. Category-specific extension validation.
+                # Only a confirmed category gets a final
+                # extension pass/fail decision.
+
+                if detected_type is not None:
+
                     requirement = find_requirement(
                         requirements,
-                        category_to_validate,
+                        detected_type,
                     )
 
                     if requirement is None:
+
                         detected_type = None
                         decision = "needs_review"
-                        reason = "Matching checklist entry not found."
+
+                        reason = (
+                            "Identified category does not exist "
+                            "in the configured checklist."
+                        )
 
                     else:
+
                         allowed_extensions = get_allowed_extensions(
                             requirement
                         )
 
-                        if decision == "matched":
-                            if extension not in allowed_extensions:
-                                decision = "invalid"
-                                reason = (
-                                    f"{extension} is not an allowed "
-                                    f"format for {requirement.name}."
-                                )
+                        if not allowed_extensions:
 
-                            else:
-                                reason = (
-                                    f"{reason} "
-                                    f"Extension {extension} is allowed."
-                                )
+                            decision = "needs_review"
 
-            # 7. Store complete validation details.
+                            reason = (
+                                f"No valid extension allowlist is "
+                                f"configured for {requirement.name}. "
+                                "Manual review required."
+                            )
+
+                        elif extension not in allowed_extensions:
+
+                            decision = "invalid"
+
+                            reason = (
+                                f"{extension} is not an allowed format "
+                                f"for {requirement.name}. "
+                                f"Allowed formats: "
+                                f"{', '.join(allowed_extensions)}."
+                            )
+
+                        elif decision == "matched":
+
+                            reason = (
+                                f"{reason} "
+                                f"Extension {extension} is allowed."
+                            )
+
+                elif suggested_type is not None:
+
+                    # Tentative semantic suggestion:
+                    # Show its allowlist but do not evaluate
+                    # the extension as a final pass/fail.
+
+                    requirement = find_requirement(
+                        requirements,
+                        suggested_type,
+                    )
+
+                    if requirement is not None:
+                        allowed_extensions = get_allowed_extensions(
+                            requirement
+                        )
+
+                elif not reason:
+
+                    decision = "needs_review"
+
+                    reason = (
+                        "Unable to identify a document category "
+                        "from the filename. Manual review required."
+                    )
+
+            # 7. Save validation details.
             validation_details = {
                 "validation_method": validation_method,
                 "matched_alias": matched_alias,
                 "suggested_type": suggested_type,
                 "extension": extension,
                 "allowed_extensions": allowed_extensions,
-                "similarity": confidence,
+                "similarity": similarity,
                 "matches": matches,
-                "document_metadata": (
-                    {
-                        "filename": document_metadata["filename"],
-                        "extension": document_metadata["extension"],
-                        "characters": document_metadata["characters"],
-                        "empty": document_metadata["empty"],
-                    }
-                    if document_metadata is not None
-                    else None
-                ),
                 "reason": reason,
             }
 
             validation = ValResult(
                 file_id=file_id,
                 detected_type=detected_type,
-                confidence=confidence,
+                confidence=similarity,
                 decision=decision,
                 reasons=json.dumps(validation_details),
             )
@@ -258,16 +322,18 @@ def validate_uploaded_file(file_id: str, file_path: str):
             session.commit()
 
             logger.info(
-                "Validation completed: file=%s method=%s "
-                "category=%s decision=%s score=%s",
+                "Validation completed: "
+                "file=%s method=%s category=%s "
+                "decision=%s similarity=%s",
                 file_id,
                 validation_method,
                 detected_type,
                 decision,
-                confidence,
+                similarity,
             )
 
         except Exception:
+
             session.rollback()
 
             logger.exception(
@@ -276,7 +342,10 @@ def validate_uploaded_file(file_id: str, file_path: str):
             )
 
             try:
-                db_file = session.get(UploadedFile, file_id)
+                db_file = session.get(
+                    UploadedFile,
+                    file_id,
+                )
 
                 if db_file:
                     db_file.status = "processing_failed"
@@ -284,6 +353,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                     session.commit()
 
             except Exception:
+
                 session.rollback()
 
                 logger.exception(

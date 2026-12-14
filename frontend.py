@@ -128,34 +128,44 @@ def get_allowed_extensions():
 
 
 def get_dashboard_counts():
-    """Count only the latest validation result for each file."""
+    """Count the latest state of every uploaded file, including failures."""
 
     result = read_db(
         """
         SELECT
-            COUNT(CASE WHEN decision = 'matched'
+            COUNT(CASE WHEN current_status = 'matched'
                 THEN 1 END) AS valid,
 
-            COUNT(CASE WHEN decision = 'needs_review'
+            COUNT(CASE WHEN current_status = 'needs_review'
                 THEN 1 END) AS review,
 
-            COUNT(CASE WHEN decision = 'invalid'
+            COUNT(CASE WHEN current_status = 'invalid'
                 THEN 1 END) AS invalid,
 
-            COUNT(CASE WHEN decision = 'processing_failed'
+            COUNT(CASE WHEN current_status = 'processing_failed'
                 THEN 1 END) AS failed
 
         FROM (
-            SELECT v.*
-            FROM ValResults v
+            SELECT
+                u.id,
+                COALESCE(v.decision, u.status) AS current_status
 
-            INNER JOIN (
-                SELECT file_id, MAX(id) AS latest_id
-                FROM ValResults
-                GROUP BY file_id
-            ) latest
+            FROM UploadedFile u
 
-            ON v.id = latest.latest_id
+            LEFT JOIN (
+                SELECT v1.*
+                FROM ValResults v1
+
+                INNER JOIN (
+                    SELECT file_id, MAX(id) AS latest_id
+                    FROM ValResults
+                    GROUP BY file_id
+                ) latest
+
+                ON v1.id = latest.latest_id
+            ) v
+
+            ON u.id = v.file_id
         )
         """
     )
@@ -454,80 +464,124 @@ else:
                     f"**{item['original_filename']}**"
                 )
 
+                uploaded_extension = (
+                    item["extension"]
+                    or Path(item["original_filename"]).suffix
+                    or "N/A"
+                )
+
                 st.caption(
                     f"Uploaded: {item['uploaded_at'] or 'Unknown'}"
-                    f" | Extension: {item['extension'] or 'N/A'}"
+                    f" | Extension: {uploaded_extension}"
                 )
 
             with right:
 
                 st.write(f"{icon} **{label}**")
 
-            # --------------------------------------
+            # --------------------------------------------------
             # VALIDATION DETAILS
-            # --------------------------------------
+            # --------------------------------------------------
 
             with st.expander("View validation details"):
 
-                st.write(
-                    "**File ID:**",
-                    item["id"],
-                )
+                st.write("**File ID:**", item["id"])
+                details = parse_validation_details(item["reasons"])
 
+                uploaded_extension = (
+                    details.get("extension")
+                    or item["extension"]
+                    or Path(item["original_filename"]).suffix
+                    or "N/A"
+                )
+                st.write("**Uploaded extension:**", uploaded_extension)
                 st.write(
                     "**Detected category:**",
                     item["detected_type"] or "Not identified",
                 )
 
-                st.write(
-                    "**Validation method:**",
-                    "Filename-based rule matching",
-                )
-
-                if item["reasons"]:
-
-                    details = parse_validation_details(
-                        item["reasons"]
+                if details:
+                    method = details.get("validation_method")
+                    method_labels = {
+                        "filename_rules": "Rule-based filename matching",
+                        "filename_semantic": "Semantic filename matching",
+                    }
+                    st.write(
+                        "**Validation method:**",
+                        method_labels.get(method, "Not available"),
                     )
 
-                    if details:
-
+                    if method == "filename_rules":
                         st.write(
                             "**Matched filename term:**",
                             details.get("matched_alias") or "No match",
                         )
+                    elif method == "filename_semantic":
+                        similarity = details.get("similarity")
+                        if similarity is not None:
+                            st.write(
+                                "**Filename semantic similarity:**",
+                                f"{similarity:.4f}",
+                            )
+                        suggested_type = details.get("suggested_type")
+                        if suggested_type:
+                            st.write("**Suggested category:**", suggested_type)
+                        matches = details.get("matches", [])
+                        if matches:
+                            st.write("**Top filename matches:**")
+                            for match in matches[:3]:
+                                category = match.get(
+                                    "category",
+                                    match.get("requirement", "Unknown"),
+                                )
+                                score = match.get("similarity")
+                                if score is not None:
+                                    st.write(f"- {category}: {score:.4f}")
 
-                        st.write(
-                            "**File extension:**",
-                            details.get("extension", item["extension"]),
-                        )
+                    extensions = details.get("allowed_extensions", [])
+                    if not isinstance(extensions, list):
+                        extensions = []
+                    st.write(
+                        "**Category allowed extensions:**",
+                        ", ".join(extensions) if extensions else "N/A",
+                    )
 
-                        extensions = details.get(
-                            "allowed_extensions",
-                            [],
-                        )
-
-                        st.write(
-                            "**Allowed extensions:**",
-                            ", ".join(extensions) if extensions else "N/A",
-                        )
-
-                        st.write(
-                            "**Validation reason:**",
-                            details.get("reason", "Not available"),
-                        )
-
+                    # A suggestion is not a confirmed category. Only
+                    # confirmed categories receive a final extension result.
+                    decision = item["decision"] or item["status"]
+                    detected_category = item["detected_type"]
+                    if not detected_category or decision == "needs_review":
+                        extension_status = "Not evaluated — category not confirmed"
+                    elif not extensions:
+                        extension_status = "Cannot evaluate — no allowlist configured"
                     else:
-                        st.info(
-                            "No structured filename-validation "
-                            "details are available for this record."
+                        normalized_extension = str(uploaded_extension).casefold().strip()
+                        if (
+                            normalized_extension != "N/A"
+                            and not normalized_extension.startswith(".")
+                        ):
+                            normalized_extension = f".{normalized_extension}"
+                        normalized_allowed = {
+                            str(ext).casefold().strip()
+                            if str(ext).strip().startswith(".")
+                            else f".{str(ext).casefold().strip()}"
+                            for ext in extensions
+                            if str(ext).strip()
+                        }
+                        extension_status = (
+                            "Allowed"
+                            if normalized_extension in normalized_allowed
+                            else "Not allowed"
                         )
-
+                    st.write("**Extension check:**", extension_status)
+                    st.write(
+                        "**Validation reason:**",
+                        details.get("reason", "Not available"),
+                    )
                 else:
-
                     st.info(
-                        "Validation is pending or no result "
-                        "has been recorded yet."
+                        "Validation is pending or no structured "
+                        "validation details are available."
                     )
 
             st.divider()
@@ -538,6 +592,7 @@ else:
 # --------------------------------------------------
 
 st.caption(
-    "DOCVERIFY | Filename-based validation | "
+    "DOCVERIFY | Hybrid document validation | "
+    "Filename matching + Semantic analysis | "
     "FastAPI + SQLite + Streamlit"
 )
