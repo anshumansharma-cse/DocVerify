@@ -6,26 +6,26 @@ DOCVERIFY is a Python-based document validation system that automates document c
 
 The application accepts document uploads through a Streamlit interface, processes them through a FastAPI backend, identifies document categories from filenames, checks permitted file formats against a predefined SQLite checklist, and generates validation results.
 
-The current implementation prioritises deterministic filename-based validation. It does not extract document text or use semantic similarity for classification.
+The current implementation uses a **two-stage filename-only classification workflow**: deterministic rule-based matching runs first, followed by semantic classification of the filename when the rules cannot identify a category. Document contents are not read or analysed in this validation stage.
 
 ---
 
 ## 🚀 Features
 
 - **Document Upload:** Upload multiple documents through a Streamlit interface.
-- **Filename-Based Classification:** Identifies document categories using predefined filename aliases and matching rules.
-- **CamelCase Support:** Recognises filenames such as `AnshumanNOC.pdf`, `MyResume.pdf`, and `NoObjectionCertificate.pdf`.
-- **Separator Normalisation:** Handles spaces, underscores, hyphens, and punctuation in filenames.
-- **Whole-Word Matching:** Prevents accidental matches such as classifying `knockout_report.pdf` as an NOC.
-- **Database-Driven Checklist:** Retrieves document categories and permitted file extensions from SQLite.
-- **Extension Validation:** Checks uploaded file extensions against the permitted formats for the detected category.
+- **Two-Stage Filename Classification:** Runs deterministic filename rules first and semantic filename classification only when rule-based matching is inconclusive.
+- **Rule-Based Matching:** Uses predefined aliases, CamelCase handling, separator normalisation, whole-phrase matching, and ambiguity handling.
+- **Semantic Filename Matching:** Uses Sentence Transformers to compare the filename (without its extension) with descriptions of configured document categories.
+- **Database-Driven Checklist:** Considers only categories configured in the SQLite `Requirements` table.
+- **Category-Specific Extension Validation:** Checks the uploaded extension only after a category has been confirmed, using that category's allowed extensions from SQLite.
+- **Validation Traceability:** Records whether classification came from `filename_rules` or `filename_semantic`, along with the matched term or semantic similarity details.
 - **Background Processing:** FastAPI schedules validation after successful uploads.
 - **Validation Decisions:** Classifies documents into:
-  - `matched` — filename category and file format accepted.
-  - `needs_review` — filename does not match a configured category.
-  - `invalid` — file is missing, empty, or uses an unsupported format for its category.
+  - `matched` — a category was confirmed and its file extension is allowed.
+  - `needs_review` — filename classification is weak, ambiguous, or could not identify a category confidently.
+  - `invalid` — file is missing, empty, or has an extension that is not allowed for its confirmed category.
   - `processing_failed` — an unexpected validation error occurred.
-- **Validation Dashboard:** Displays validation statistics, recent uploads, detected categories, matched filename terms, and decision explanations.
+- **Validation Dashboard:** Displays validation statistics, recent uploads, detected or suggested categories, classification method, semantic similarity details, extension checks, and decision explanations.
 - **Automated Testing:** Pytest-based tests cover filename matching, aliases, CamelCase handling, and false-positive prevention.
 
 ---
@@ -39,7 +39,7 @@ The current implementation prioritises deterministic filename-based validation. 
 | Frontend | Streamlit |
 | Database | SQLite |
 | ORM | SQLModel |
-| Filename Classification | Custom Python rule-based matching |
+| Filename Classification | Rule-based matching + Sentence Transformers semantic fallback |
 | API Communication | Requests |
 | Environment Management | uv |
 | Testing | Pytest |
@@ -55,6 +55,7 @@ DOCVERIFY/
 ├── services/
 │   ├── __init__.py
 │   ├── filename_match.py
+│   ├── semantic_match.py
 │   └── val_service.py
 │
 ├── storage/
@@ -85,8 +86,9 @@ DOCVERIFY/
 | `frontend.py` | Streamlit dashboard and upload interface |
 | `database.py` | SQLite database connection and session management |
 | `models.py` | SQLModel database table definitions |
-| `services/filename_match.py` | Filename normalisation and document-category matching |
-| `services/val_service.py` | Validation logic, extension checks, and result persistence |
+| `services/filename_match.py` | Deterministic filename normalisation and rule-based category matching |
+| `services/semantic_match.py` | Filename-only semantic classification fallback; compares filename stems with configured category descriptions |
+| `services/val_service.py` | Orchestrates both filename-classification stages, category-specific extension checks, and result persistence |
 | `tests/test_filename_match.py` | Automated tests for filename matching |
 | `test.db` | Active SQLite database |
 | `test_backup.db` | Database backup |
@@ -100,11 +102,12 @@ DOCVERIFY/
 3. Uploaded files are stored locally, and their metadata is recorded in SQLite.
 4. A background validation task is scheduled.
 5. The validation service retrieves the uploaded-file record and configured document requirements.
-6. The filename matching service normalises the filename and searches for configured category aliases.
-7. The detected category is matched against the corresponding database checklist entry.
-8. The uploaded file extension is checked against the permitted formats.
-9. The final validation decision and supporting details are stored in SQLite.
-10. The Streamlit dashboard displays the validation outcome.
+6. The validation service first asks the rule-based filename matcher to identify a category using configured aliases.
+7. If rule-based matching is inconclusive, the semantic matcher analyses only the filename stem (the filename without its extension) and compares it with descriptions of categories configured in the `Requirements` table.
+8. If neither stage confirms a category, the result is `needs_review`; the extension is displayed but is not evaluated against a category allowlist.
+9. Once a category is confirmed, the validation service looks up that category's permitted extensions in SQLite and performs the final extension pass/fail check.
+10. The classification method, supporting details, extension result, and final decision are stored in SQLite.
+11. The Streamlit dashboard displays the validation outcome.
 
 ### Validation Workflow
 
@@ -124,16 +127,24 @@ File Storage + SQLite
 Background Validation
     |
     v
-Filename Normalisation
+Rule-Based Filename Matching
     |
     v
-Filename-Based Category Matching
+Category confirmed?
     |
-    v
-Database Checklist Lookup
-    |
-    v
-Extension Validation
+    +---- Yes --------------------+
+    |                             |
+    No                            v
+    |                    Category Allowlist Lookup
+    v                             |
+Semantic Filename Matching       v
+    |                    Extension Pass/Fail Check
+    v                             |
+Category confirmed?              |
+    |                             |
+    +---- No: needs_review        |
+    |                             |
+    +---- Yes --------------------+
     |
     v
 Validation Decision
@@ -167,9 +178,11 @@ This allows checklist rules and permitted formats to be modified through the dat
 
 ## 🔎 Filename Matching
 
-DOCVERIFY uses a custom rule-based matching system.
+DOCVERIFY uses a two-stage filename-only classification system.
 
-The filename matching service performs:
+### Stage 1: Rule-Based Filename Matching
+
+The rule-based matcher runs first. It uses configured aliases and performs:
 
 - Case normalisation.
 - CamelCase boundary detection.
@@ -194,11 +207,21 @@ The filename matching service performs:
 | `knockout_report.pdf` | No match |
 | `random_document.pdf` | No match |
 
-Only categories configured in the database checklist can be returned as valid matches.
+Only categories configured in the database checklist can be returned as matches.
 
-### NOC-Specific Behaviour
+### Stage 2: Semantic Filename Matching
 
-NOC validation currently follows the filename-only workflow.
+If rule-based matching is inconclusive, the semantic matcher compares the filename stem (excluding `.pdf`, `.docx`, and other extensions) against descriptions of the categories configured in SQLite. It uses the `sentence-transformers/all-MiniLM-L6-v2` model. The semantic matcher does not open files or inspect their contents.
+
+The semantic matcher uses a similarity threshold and an ambiguity margin. A weak top score or close competing scores produces `needs_review` rather than forcing a category. Similarity scores are ranking signals, not calibrated probabilities or confidence percentages.
+
+### Example Fallback Behaviour
+
+A filename such as `My_College_Leaving_Document.pdf` may not contain an exact configured alias. The semantic stage can suggest a category based on the filename wording. If the result is ambiguous, the file remains `needs_review` for manual review.
+
+NOC is treated like every other configured category: it can be identified by the rule-based matcher or suggested by the semantic filename fallback. There is no NOC-specific content-reading path.
+
+### NOC Example
 
 For example:
 
@@ -218,7 +241,7 @@ NOC exists in database checklist
 Decision: matched
 ```
 
-**Important:** NOC documents are not opened or read during this validation process. No PDF text extraction, semantic matching, or content review is performed.
+**Important:** NOC documents are not opened or read during this validation process. Semantic matching, when needed, analyses the filename only—not the document content.
 
 ---
 
@@ -234,7 +257,7 @@ The database maintains:
 
 The `Requirements` table acts as the configurable checklist for supported document categories.
 
-The validation service retrieves the relevant checklist entry and checks the uploaded file extension against its allowed formats.
+The validation service retrieves the relevant checklist entry after a category has been confirmed. It then checks the uploaded file extension against that category's allowed formats. If classification remains inconclusive, the extension check is recorded as not evaluated because there is no confirmed category against which to apply an allowlist.
 
 ---
 
@@ -242,14 +265,14 @@ The validation service retrieves the relevant checklist entry and checks the upl
 
 | Decision | Meaning |
 |---|---|
-| `matched` | Filename category identified and extension accepted |
-| `needs_review` | No configured category matched the filename |
-| `invalid` | File is missing, empty, or uses a disallowed extension |
+| `matched` | A category was confirmed by filename rules or semantic filename matching, and the extension is allowed |
+| `needs_review` | Filename classification is below threshold, ambiguous, or otherwise inconclusive; extension check is not evaluated |
+| `invalid` | File is missing, empty, or its extension is disallowed for the confirmed category |
 | `processing_failed` | Unexpected validation error |
 
-The dashboard displays validation counts, recent activity, detected categories, matched filename terms, and validation reasons.
+The dashboard displays validation counts, recent activity, detected or suggested categories, the classification method, matched filename terms or semantic similarity scores, category-allowed extensions, extension-check status, and validation reasons.
 
-Confidence scores are not used because the current classification system is deterministic and rule-based.
+Semantic similarity scores are not probabilities. They are used only to rank filename-to-category matches and determine whether a result is strong and distinct enough to confirm.
 
 ---
 
@@ -257,7 +280,7 @@ Confidence scores are not used because the current classification system is dete
 
 The project uses Pytest for automated testing.
 
-Tests cover:
+Tests currently cover the rule-based filename matcher, including:
 
 - Exact filename matches.
 - Filename aliases.
@@ -329,16 +352,15 @@ http://localhost:8501
 
 DocVerify is currently an MVP focused on filename-based document classification and file-format validation.
 
-- Classification depends on filenames matching predefined aliases.
-- Unknown or ambiguous filenames are not automatically classified.
-- The system does not inspect document contents.
+- Classification depends on filename wording; semantic matching may still leave unfamiliar or ambiguous names for manual review.
+- The system does not inspect document contents in this stage.
 - The system does not verify document authenticity.
 - A correctly named file may contain incorrect or unrelated content and still pass filename-based validation.
 - Scanned PDFs, OCR, and image-based document recognition are not implemented in the current workflow.
 - Uploaded documents and SQLite databases are currently stored locally.
 - The current background-task implementation is intended for a lightweight MVP, not a distributed production workload.
 
-A `matched` result indicates that the file passed the implemented filename and extension checks. It does not establish the authenticity or correctness of the document.
+A `matched` result indicates that the filename classification stage confirmed a category and the file passed that category's extension check. It does not establish the authenticity or correctness of the document.
 
 ---
 
