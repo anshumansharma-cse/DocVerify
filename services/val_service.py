@@ -1,4 +1,6 @@
 
+# File Validation Automation
+
 import json
 import logging
 from pathlib import Path
@@ -14,14 +16,17 @@ logger = logging.getLogger(__name__)
 
 def get_allowed_extensions(requirement: Requirement) -> list[str]:
     """Read allowed extensions from the database checklist."""
+
     try:
-        exstensions = json.loads(requirement.allowed_extensions or "[]")
+        extensions = json.loads(
+            requirement.allowed_extensions or "[]"
+        )
 
         if not isinstance(extensions, list):
             return []
 
         return [
-            str(ext).casefold()
+            str(ext).casefold().strip()
             for ext in extensions
         ]
 
