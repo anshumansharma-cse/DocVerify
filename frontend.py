@@ -1,267 +1,543 @@
 
-import sqlite3
 import json
+import sqlite3
 from pathlib import Path
 
 import requests
 import streamlit as st
 
 
-# CONFIG
-DB = Path(__file__).parent / "test.db"
-API = "http://127.0.0.1:8000"
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
-EXTENSIONS = ["pdf", "docx", "doc", "txt", "jpg", "jpeg", "png"]
+BASE_DIR = Path(__file__).parent.resolve()
+DB = BASE_DIR / "test.db"
+
+API = "http://127.0.0.1:8000"
 
 st.set_page_config(
     page_title="DOCVERIFY",
     page_icon="📁",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
 
-# STYLE
-st.markdown("""
-<style>
-.stApp {
-    background: #101827;
-    color: #f1f5f9;
-}
+# --------------------------------------------------
+# CUSTOM STYLING
+# --------------------------------------------------
 
-.block-container {
-    padding-top: 2rem;
-    max-width: 1200px;
-}
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-color: #101827;
+        color: #f1f5f9;
+    }
 
-[data-testid="stMetric"] {
-    background: #1d293b;
-    padding: 18px;
-    border: 1px solid #344256;
-    border-radius: 12px;
-}
+    .block-container {
+        padding-top: 2rem;
+        max-width: 1250px;
+    }
 
-[data-testid="stMetricValue"] {
-    color: #f8fafc;
-}
+    [data-testid="stMetric"] {
+        background: #1d293b;
+        padding: 18px;
+        border: 1px solid #344256;
+        border-radius: 12px;
+    }
 
-h1 {
-    letter-spacing: -1px;
-}
-</style>
-""", unsafe_allow_html=True)
+    [data-testid="stMetricValue"] {
+        color: #f8fafc;
+    }
+
+    [data-testid="stMetricLabel"] {
+        color: #cbd5e1;
+    }
+
+    h1 {
+        letter-spacing: -1px;
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
-# DATABASE
+# --------------------------------------------------
+# DATABASE FUNCTIONS
+# --------------------------------------------------
+
 def read_db(query, params=()):
+    """Execute a read-only SQLite query."""
+
+    if not DB.exists():
+        raise FileNotFoundError(
+            f"Database not found: {DB}"
+        )
+
     with sqlite3.connect(
         f"{DB.as_uri()}?mode=ro",
-        uri=True
-    ) as con:
+        uri=True,
+        timeout=10,
+    ) as connection:
 
-        con.row_factory = sqlite3.Row
+        connection.row_factory = sqlite3.Row
 
         return [
             dict(row)
-            for row in con.execute(query, params)
+            for row in connection.execute(query, params)
         ]
 
 
-# DASHBOARD DATA
-try:
-    counts = read_db("""
-        SELECT
-            COUNT(CASE WHEN decision='matched' THEN 1 END) AS valid,
-            COUNT(CASE WHEN decision='needs_review' THEN 1 END) AS review,
-            COUNT(CASE WHEN decision='invalid' THEN 1 END) AS invalid
-        FROM ValResults
-    """)[0]
+def get_allowed_extensions():
+    """Read permitted upload extensions from Requirements."""
 
-    history = read_db("""
+    requirements = read_db(
+        """
+        SELECT allowed_extensions
+        FROM Requirements
+        """
+    )
+
+    extensions = set()
+
+    for requirement in requirements:
+
+        try:
+            configured = json.loads(
+                requirement["allowed_extensions"] or "[]"
+            )
+
+            if isinstance(configured, list):
+                for extension in configured:
+                    extension = str(extension).lower().strip()
+
+                    if extension.startswith("."):
+                        extension = extension[1:]
+
+                    if extension:
+                        extensions.add(extension)
+
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+    return sorted(extensions)
+
+
+def get_dashboard_counts():
+    """Count only the latest validation result for each file."""
+
+    result = read_db(
+        """
+        SELECT
+            COUNT(CASE WHEN decision = 'matched'
+                THEN 1 END) AS valid,
+
+            COUNT(CASE WHEN decision = 'needs_review'
+                THEN 1 END) AS review,
+
+            COUNT(CASE WHEN decision = 'invalid'
+                THEN 1 END) AS invalid,
+
+            COUNT(CASE WHEN decision = 'processing_failed'
+                THEN 1 END) AS failed
+
+        FROM (
+            SELECT v.*
+            FROM ValResults v
+
+            INNER JOIN (
+                SELECT file_id, MAX(id) AS latest_id
+                FROM ValResults
+                GROUP BY file_id
+            ) latest
+
+            ON v.id = latest.latest_id
+        )
+        """
+    )
+
+    return result[0]
+
+
+def get_upload_history():
+    """Return one latest validation result per uploaded file."""
+
+    return read_db(
+        """
         SELECT
             u.id,
             u.original_filename,
+            u.extension,
             u.status,
             u.uploaded_at,
+
             v.detected_type,
             v.confidence,
             v.decision,
-            v.reasons
-        FROM UploadedFile u
-        LEFT JOIN ValResults v ON u.id = v.file_id
-        ORDER BY u.uploaded_at DESC
-        LIMIT 20
-    """)
+            v.reasons,
+            v.validation_time
 
-except sqlite3.Error as e:
-    st.error(f"Database error: {e}")
+        FROM UploadedFile u
+
+        LEFT JOIN (
+            SELECT v1.*
+            FROM ValResults v1
+
+            INNER JOIN (
+                SELECT file_id, MAX(id) AS latest_id
+                FROM ValResults
+                GROUP BY file_id
+            ) latest
+
+            ON v1.id = latest.latest_id
+        ) v
+
+        ON u.id = v.file_id
+
+        ORDER BY u.uploaded_at DESC
+        LIMIT 30
+        """
+    )
+
+
+# --------------------------------------------------
+# VALIDATION DETAILS
+# --------------------------------------------------
+
+def parse_validation_details(raw_reasons):
+    """Safely parse validation JSON stored in SQLite."""
+
+    if not raw_reasons:
+        return {}
+
+    try:
+        details = json.loads(raw_reasons)
+
+        if isinstance(details, dict):
+            return details
+
+        return {}
+
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def get_status_display(item):
+    """Determine the current status of an uploaded file."""
+
+    decision = item["decision"]
+    status = item["status"]
+
+    current = decision or status or "uploaded"
+
+    status_map = {
+        "matched": ("🟢", "VALID", "success"),
+        "needs_review": ("🟡", "NEEDS REVIEW", "warning"),
+        "invalid": ("🔴", "INVALID", "error"),
+        "processing": ("🔄", "PROCESSING", "info"),
+        "uploaded": ("⏳", "PENDING", "info"),
+        "processing_failed": ("🔴", "FAILED", "error"),
+    }
+
+    return status_map.get(
+        current,
+        ("⚪", current.upper(), "info"),
+    )
+
+
+# --------------------------------------------------
+# LOAD DASHBOARD DATA
+# --------------------------------------------------
+
+try:
+    counts = get_dashboard_counts()
+    history = get_upload_history()
+    allowed_extensions = get_allowed_extensions()
+
+except (sqlite3.Error, FileNotFoundError) as error:
+    st.error(f"Could not load dashboard data: {error}")
     st.stop()
 
 
+# --------------------------------------------------
 # HEADER
+# --------------------------------------------------
+
 left, right = st.columns([4, 1])
 
 with left:
-    st.title("DOCVERIFY")
-    st.caption("AUTOMATED DOCUMENT VALIDATION")
+    st.title("📁 DOCVERIFY")
+    st.caption(
+        "AUTOMATED DOCUMENT VALIDATION SYSTEM"
+    )
 
 with right:
-    st.write("")
-
-    if st.button("↻ Refresh", use_container_width=True):
+    if st.button(
+        "↻ Refresh",
+        use_container_width=True,
+    ):
         st.rerun()
 
 st.divider()
 
 
-# METRICS
-st.subheader("Overview")
+# --------------------------------------------------
+# OVERVIEW
+# --------------------------------------------------
 
-a, b, c = st.columns(3)
+st.subheader("Dashboard Overview")
 
-a.metric("✓ Valid", counts["valid"])
-b.metric("◷ Needs Review", counts["review"])
-c.metric("✕ Invalid", counts["invalid"])
+col1, col2, col3, col4 = st.columns(4)
 
-st.divider()
-
-
-# UPLOAD
-st.subheader("Upload documents")
-
-files = st.file_uploader(
-    "Choose files",
-    type=EXTENSIONS,
-    accept_multiple_files=True,
-    label_visibility="collapsed"
+col1.metric(
+    "✓ Valid",
+    counts["valid"],
 )
 
-if st.button(
-    "Upload & Validate",
-    type="primary",
-    disabled=not files,
-    use_container_width=True
-):
+col2.metric(
+    "◷ Needs Review",
+    counts["review"],
+)
 
-    for file in files:
+col3.metric(
+    "✕ Invalid",
+    counts["invalid"],
+)
 
-        try:
-            response = requests.post(
-                f"{API}/upload",
-                files={
-                    "file": (
-                        file.name,
-                        file.getvalue(),
-                        file.type or "application/octet-stream"
-                    )
-                },
-                timeout=60
-            )
-
-            response.raise_for_status()
-
-            st.success(f"Uploaded: {file.name}")
-
-        except requests.RequestException as e:
-            st.error(f"{file.name}: {e}")
-
-    st.info(
-        "Validation runs in the background. "
-        "Refresh shortly to see the results."
-    )
+col4.metric(
+    "⚠ Failed",
+    counts["failed"],
+)
 
 st.divider()
 
 
+# --------------------------------------------------
+# UPLOAD SECTION
+# --------------------------------------------------
+
+st.subheader("Upload Documents")
+
+if not allowed_extensions:
+
+    st.warning(
+        "No allowed file extensions are configured "
+        "in the Requirements table."
+    )
+
+else:
+
+    st.caption(
+        "Allowed formats: "
+        + ", ".join(
+            f".{extension}"
+            for extension in allowed_extensions
+        )
+    )
+
+    files = st.file_uploader(
+        "Choose documents to upload",
+        type=allowed_extensions,
+        accept_multiple_files=True,
+        help="Select one or more documents.",
+    )
+
+    if st.button(
+        "Upload & Validate",
+        type="primary",
+        disabled=not files,
+        use_container_width=True,
+    ):
+
+        uploaded_count = 0
+        failed_count = 0
+
+        progress = st.progress(0)
+
+        for index, file in enumerate(files):
+
+            try:
+                response = requests.post(
+                    f"{API}/upload",
+
+                    files={
+                        "file": (
+                            file.name,
+                            file.getvalue(),
+                            file.type or "application/octet-stream",
+                        )
+                    },
+
+                    timeout=120,
+                )
+
+                response.raise_for_status()
+
+                result = response.json()
+
+                st.success(
+                    f"Uploaded: {file.name}"
+                    f" | ID: {result.get('file_id', 'N/A')}"
+                )
+
+                uploaded_count += 1
+
+            except requests.RequestException as error:
+
+                failed_count += 1
+
+                error_message = str(error)
+
+                if error.response is not None:
+                    try:
+                        error_message = error.response.json().get(
+                            "detail",
+                            error_message,
+                        )
+                    except (ValueError, AttributeError):
+                        pass
+
+                st.error(
+                    f"Upload failed: {file.name} — {error_message}"
+                )
+
+            progress.progress(
+                (index + 1) / len(files)
+            )
+
+        if uploaded_count:
+            st.info(
+                f"{uploaded_count} file(s) uploaded. "
+                "Background validation has been scheduled. "
+                "Refresh shortly to see the results."
+            )
+
+        if failed_count:
+            st.warning(
+                f"{failed_count} file(s) could not be uploaded."
+            )
+
+
+st.divider()
+
+
+# --------------------------------------------------
 # RECENT ACTIVITY
-st.subheader("Recent activity")
+# --------------------------------------------------
+
+st.subheader("Recent Activity")
 
 if not history:
 
-    st.info("No documents uploaded yet.")
+    st.info(
+        "No documents uploaded yet. "
+        "Upload your first document to get started."
+    )
 
 else:
 
     for item in history:
 
-        decision = (
-            item["decision"]
-            or item["status"]
-            or "pending"
-        )
+        icon, label, status_type = get_status_display(item)
 
-        styles = {
-            "matched": ("🟢", "VALID"),
-            "needs_review": ("🟡", "REVIEW"),
-            "invalid": ("🔴", "INVALID"),
-            "processing": ("🔄", "PROCESSING"),
-            "uploaded": ("⏳", "PENDING"),
-            "processing_failed": ("🔴", "FAILED")
-        }
+        with st.container():
 
-        icon, label = styles.get(
-            decision,
-            ("⚪", decision.upper())
-        )
+            left, right = st.columns([4, 1])
 
-        col1, col2 = st.columns([4, 1])
+            with left:
 
-        with col1:
-            st.write(f"**{item['original_filename']}**")
-            st.caption(item["uploaded_at"])
-
-        with col2:
-            st.write(f"{icon} {label}")
-
-        # VALIDATION DETAILS
-        with st.expander("View validation details"):
-
-            st.write(
-                "**Detected category:**",
-                item["detected_type"] or "Unknown"
-            )
-
-            confidence = item["confidence"]
-
-            if confidence is not None:
                 st.write(
-                    "**Semantic similarity:**",
-                    f"{confidence:.4f}"
-                )
-            else:
-                st.write("**Semantic similarity:** N/A")
-
-            if item["reasons"]:
-
-                try:
-                    details = json.loads(item["reasons"])
-
-                    st.write(
-                        "**Validation reason:**",
-                        details.get("reason", "Not available")
-                    )
-
-                    st.write(
-                        "**File extension:**",
-                        details.get("extension", "N/A")
-                    )
-
-                    st.write(
-                        "**Allowed extensions:**",
-                        ", ".join(
-                            details.get("allowed_extensions", [])
-                        ) or "N/A"
-                    )
-
-                    if details.get("semantic_result"):
-                        st.write("**Semantic matching details**")
-                        st.json(details["semantic_result"])
-
-                except (json.JSONDecodeError, TypeError):
-                    st.write(item["reasons"])
-
-            else:
-                st.info(
-                    "Validation details are not available yet."
+                    f"**{item['original_filename']}**"
                 )
 
-        st.divider()
+                st.caption(
+                    f"Uploaded: {item['uploaded_at'] or 'Unknown'}"
+                    f" | Extension: {item['extension'] or 'N/A'}"
+                )
+
+            with right:
+
+                st.write(f"{icon} **{label}**")
+
+            # --------------------------------------
+            # VALIDATION DETAILS
+            # --------------------------------------
+
+            with st.expander("View validation details"):
+
+                st.write(
+                    "**File ID:**",
+                    item["id"],
+                )
+
+                st.write(
+                    "**Detected category:**",
+                    item["detected_type"] or "Not identified",
+                )
+
+                st.write(
+                    "**Validation method:**",
+                    "Filename-based rule matching",
+                )
+
+                if item["reasons"]:
+
+                    details = parse_validation_details(
+                        item["reasons"]
+                    )
+
+                    if details:
+
+                        st.write(
+                            "**Matched filename term:**",
+                            details.get("matched_alias") or "No match",
+                        )
+
+                        st.write(
+                            "**File extension:**",
+                            details.get("extension", item["extension"]),
+                        )
+
+                        extensions = details.get(
+                            "allowed_extensions",
+                            [],
+                        )
+
+                        st.write(
+                            "**Allowed extensions:**",
+                            ", ".join(extensions) if extensions else "N/A",
+                        )
+
+                        st.write(
+                            "**Validation reason:**",
+                            details.get("reason", "Not available"),
+                        )
+
+                    else:
+                        st.info(
+                            "No structured filename-validation "
+                            "details are available for this record."
+                        )
+
+                else:
+
+                    st.info(
+                        "Validation is pending or no result "
+                        "has been recorded yet."
+                    )
+
+            st.divider()
+
+
+# --------------------------------------------------
+# FOOTER
+# --------------------------------------------------
+
+st.caption(
+    "DOCVERIFY | Filename-based validation | "
+    "FastAPI + SQLite + Streamlit"
+)
