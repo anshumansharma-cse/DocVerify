@@ -1,172 +1,116 @@
+# DocVerify
 
-# DOCVERIFY 📁
-### Automated Document Validation System
+**Automated document classification and requirement validation**
 
-DOCVERIFY is a Python-based document validation system that automates document classification and file-format verification using **rule-based filename matching** and database-driven validation rules.
+DocVerify is a Python application that accepts document uploads, identifies document categories, checks permitted file formats, analyses document content, and evaluates category-specific requirements.
 
-The application accepts document uploads through a Streamlit interface, processes them through a FastAPI backend, identifies document categories from filenames, checks permitted file formats against a predefined SQLite checklist, and generates validation results.
+The application uses a Streamlit frontend, a FastAPI backend, and SQLite for persistence. Its validation pipeline combines deterministic filename rules, semantic filename matching, content-based classification, and a schema-driven requirement evaluation engine.
 
-The current implementation uses a **two-stage filename-only classification workflow**: deterministic rule-based matching runs first, followed by semantic classification of the filename when the rules cannot identify a category. Document contents are not read or analysed in this validation stage.
-
----
-
-## 🚀 Features
-
-- **Document Upload:** Upload multiple documents through a Streamlit interface.
-- **Two-Stage Filename Classification:** Runs deterministic filename rules first and semantic filename classification only when rule-based matching is inconclusive.
-- **Rule-Based Matching:** Uses predefined aliases, CamelCase handling, separator normalisation, whole-phrase matching, and ambiguity handling.
-- **Semantic Filename Matching:** Uses Sentence Transformers to compare the filename (without its extension) with descriptions of configured document categories.
-- **Database-Driven Checklist:** Considers only categories configured in the SQLite `Requirements` table.
-- **Category-Specific Extension Validation:** Checks the uploaded extension only after a category has been confirmed, using that category's allowed extensions from SQLite.
-- **Validation Traceability:** Records whether classification came from `filename_rules` or `filename_semantic`, along with the matched term or semantic similarity details.
-- **Background Processing:** FastAPI schedules validation after successful uploads.
-- **Validation Decisions:** Classifies documents into:
-  - `matched` — a category was confirmed and its file extension is allowed.
-  - `needs_review` — filename classification is weak, ambiguous, or could not identify a category confidently.
-  - `invalid` — file is missing, empty, or has an extension that is not allowed for its confirmed category.
-  - `processing_failed` — an unexpected validation error occurred.
-- **Validation Dashboard:** Displays validation statistics, recent uploads, detected or suggested categories, classification method, semantic similarity details, extension checks, and decision explanations.
-- **Automated Testing:** Pytest-based tests cover filename matching, aliases, CamelCase handling, and false-positive prevention.
+> **Current status:** The requirement-evaluation engine is implemented, but the schemas currently present in the registry are illustrative drafts. Draft or missing schemas are not eligible for automated requirement evaluation, so documents that otherwise pass earlier stages are routed to `needs_review`.
 
 ---
 
-## 🛠️ Tech Stack
+## Features
 
-| Component | Technology |
-|---|---|
-| Programming Language | Python |
-| Backend | FastAPI |
-| Frontend | Streamlit |
-| Database | SQLite |
-| ORM | SQLModel |
-| Filename Classification | Rule-based matching + Sentence Transformers semantic fallback |
-| API Communication | Requests |
-| Environment Management | uv |
-| Testing | Pytest |
-| Version Control | Git & GitHub |
+- Upload documents through a Streamlit interface.
+- Store uploaded files and metadata locally.
+- Persist upload records and validation results in SQLite.
+- Identify document categories using rule-based filename matching.
+- Use semantic filename matching when rule-based matching is inconclusive.
+- Validate file extensions against category-specific allowlists stored in SQLite.
+- Extract text from supported PDF and DOCX documents.
+- Classify document content using category cues and semantic similarity.
+- Reconcile filename and content classifications conservatively.
+- Evaluate document fields against declarative, versioned requirement schemas.
+- Support mandatory fields, optional fields, alternative groups, conditional rules, and multiple evidence types.
+- Store structured validation outcomes and bounded, redacted evidence snippets.
+- Run validation as a FastAPI background task.
+- Display upload and validation information in the Streamlit dashboard.
 
----
+## Validation pipeline
 
-## 🏗️ Project Structure
+Each non-empty uploaded file follows the same validation process, including NOC documents. NOC has no special bypass or exemption.
+
+1. **File integrity:** Check that the stored file exists and is not empty.
+2. **Filename rules:** Try deterministic alias matching, including normalisation for spaces, underscores, hyphens, punctuation, and CamelCase.
+3. **Semantic filename fallback:** If rule-based matching is inconclusive, compare the filename with configured category descriptions.
+4. **Extension validation:** For an identified category, check the extension against that category's SQLite allowlist.
+5. **Document reading:** Extract text from supported PDF and DOCX files.
+6. **Content identification:** Classify the extracted text using category cues and semantic matching.
+7. **Reconciliation:** Compare filename and content results. Conflicting or inconclusive signals are routed to manual review rather than forcing a category.
+8. **Requirement evaluation:** If a category is established, check whether an active requirement schema exists. If eligible, evaluate its configured requirements.
+9. **Persistence:** Save the decision, explanation, and structured validation details.
+
+### Workflow overview
 
 ```text
-DOCVERIFY/
-│
-├── services/
-│   ├── __init__.py
-│   ├── document_reader.py
-│   ├── filename_match.py
-│   ├── semantic_match.py
-│   ├── text_extractor.py
-│   └── val_service.py
-│
-├── storage/
-│   └── uploads/
-│
-├── tests/
-│   ├── test_content_extraction.py
-│   └── test_filename_match.py
-│
-├── main.py
-├── frontend.py
-├── database.py
-├── models.py
-│
-├── test.db
-├── test_backup.db
-│
-├── pyproject.toml
-├── uv.lock
-├── README.md
-└── .gitignore
+Document upload
+      |
+      v
+Streamlit frontend
+      |
+      v
+FastAPI upload endpoint
+      |
+      +---- Save document to storage
+      |
+      +---- Save upload metadata to SQLite
+      |
+      v
+Background validation
+      |
+      v
+File integrity checks
+      |
+      v
+Rule-based filename matching
+      |
+      +---- Inconclusive? ----> Semantic filename matching
+      |                                  |
+      +----------------------------------+
+      |
+      v
+Category-specific extension check
+      |
+      v
+Document text extraction (PDF / DOCX)
+      |
+      v
+Content classification
+      |
+      v
+Filename-content reconciliation
+      |
+      v
+Requirement schema lookup
+      |
+      +---- Active schema? ----> Requirement evaluation
+      |
+      +---- Draft / missing / disabled schema
+      |                         |
+      +-------------------------+
+      |
+      v
+Persist result in SQLite
+      |
+      v
+Streamlit dashboard
 ```
 
-### Core Components
+## Validation outcomes
 
-| File | Responsibility |
+| Outcome | Meaning |
 |---|---|
-| `main.py` | FastAPI backend, document upload endpoint, file storage, and background-task scheduling |
-| `frontend.py` | Streamlit dashboard and upload interface |
-| `database.py` | SQLite database connection and session management |
-| `models.py` | SQLModel database table definitions |
-| `services/filename_match.py` | Deterministic filename normalisation and rule-based category matching |
-| `services/semantic_match.py` | Filename-only semantic classification fallback; compares filename stems with configured category descriptions |
-| `services/text_extractor.py` | Text extraction for text-based PDF and DOCX (paragraphs, tables, headers, footers) with typed extraction errors (Phase 1 preparation; not yet wired into validation) |
-| `services/document_reader.py` | Safe document-reading wrapper returning extracted text, metadata, and structured error/empty statuses (Phase 1 preparation; not yet wired into validation) |
-| `services/val_service.py` | Orchestrates both filename-classification stages, category-specific extension checks, and result persistence |
-| `tests/test_filename_match.py` | Automated tests for filename matching |
-| `tests/test_content_extraction.py` | Automated tests for PDF/DOCX text extraction and structured extraction error handling |
-| `test.db` | Active SQLite database |
-| `test_backup.db` | Database backup |
+| `matched` | The category and content have been reconciled successfully, the extension is allowed, and applicable active requirements pass. |
+| `needs_review` | Classification is inconclusive or conflicting, content cannot be read, or the requirement schema is missing, draft, disabled, or does not pass evaluation. |
+| `invalid` | The file is missing or empty, or its extension is not allowed for the identified category. |
+| `processing_failed` | An unexpected validation error prevented normal processing. |
 
----
+A semantic similarity score is a matching signal, not a calibrated probability.
 
-## ⚙️ How It Works
+## Supported document categories
 
-1. A user uploads one or more documents through the Streamlit dashboard.
-2. FastAPI receives the uploaded files.
-3. Uploaded files are stored locally, and their metadata is recorded in SQLite.
-4. A background validation task is scheduled.
-5. The validation service retrieves the uploaded-file record and configured document requirements.
-6. The validation service first asks the rule-based filename matcher to identify a category using configured aliases.
-7. If rule-based matching is inconclusive, the semantic matcher analyses only the filename stem (the filename without its extension) and compares it with descriptions of categories configured in the `Requirements` table.
-8. If neither stage confirms a category, the result is `needs_review`; the extension is displayed but is not evaluated against a category allowlist.
-9. Once a category is confirmed, the validation service looks up that category's permitted extensions in SQLite and performs the final extension pass/fail check.
-10. The classification method, supporting details, extension result, and final decision are stored in SQLite.
-11. The Streamlit dashboard displays the validation outcome.
-
-### Validation Workflow
-
-```text
-User Upload
-    |
-    v
-Streamlit Frontend
-    |
-    v
-FastAPI Backend
-    |
-    v
-File Storage + SQLite
-    |
-    v
-Background Validation
-    |
-    v
-Rule-Based Filename Matching
-    |
-    v
-Category confirmed?
-    |
-    +---- Yes --------------------+
-    |                             |
-    No                            v
-    |                    Category Allowlist Lookup
-    v                             |
-Semantic Filename Matching       v
-    |                    Extension Pass/Fail Check
-    v                             |
-Category confirmed?              |
-    |                             |
-    +---- No: needs_review        |
-    |                             |
-    +---- Yes --------------------+
-    |
-    v
-Validation Decision
-    |
-    v
-SQLite Result Storage
-    |
-    v
-Streamlit Dashboard
-```
-
----
-
-## 📋 Validation Categories
-
-The initial checklist includes seven document categories:
+The initial SQLite checklist contains these categories:
 
 1. Resume
 2. NOC (No Objection Certificate)
@@ -176,234 +120,170 @@ The initial checklist includes seven document categories:
 6. Identity Proof
 7. Experience / Internship Certificate
 
-Permitted file extensions are maintained in the SQLite `Requirements` table.
+The permitted extensions for each category are stored in the `Requirements` table. The database checklist controls which categories and extensions are available to the validation pipeline.
 
-This allows checklist rules and permitted formats to be modified through the database rather than hardcoding every category-specific extension rule into the validation service.
+### NOC follows the common pipeline
 
----
+NOC is treated at par with every other category. For example, `NOC.pdf` is not automatically accepted based on its filename. It goes through filename classification, extension validation, text extraction, content classification, reconciliation, and requirement-schema evaluation like the other categories.
 
-## 🔎 Filename Matching
+## Requirement schema engine
 
-DOCVERIFY uses a two-stage filename-only classification system.
+The requirement engine separates document identification from checking whether a document contains the information required for its category.
 
-### Stage 1: Rule-Based Filename Matching
+Schemas are defined and validated using Pydantic models. The schema model supports:
 
-The rule-based matcher runs first. It uses configured aliases and performs:
+- Mandatory fields
+- Optional fields
+- Alternative requirement groups
+- Conditional rules
+- Regex, keyword, and section-heading evidence
+- Schema versions and statuses
+- Field-level evaluation results
+- Redacted, bounded evidence snippets
 
-- Case normalisation.
-- CamelCase boundary detection.
-- Underscore and hyphen normalisation.
-- Punctuation handling.
-- Whole-phrase matching.
-- Longest-alias preference.
-- Ambiguity handling.
-- Database checklist category verification.
+The registry currently contains illustrative draft schemas for Resume and NOC. These are explicitly **not production policy**. The other categories do not yet have schemas in the registry.
 
-### Example Matches
+Only schemas marked `active` are eligible for automated requirement evaluation. Do not change a draft schema to `active` until its requirements have been reviewed and approved by the relevant policy owner.
 
-| Uploaded Filename | Detected Category |
-|---|---|
-| `NOC.pdf` | NOC |
-| `AnshumanNOC.pdf` | NOC |
-| `Anshuman_NOC.pdf` | NOC |
-| `NoObjectionCertificate.pdf` | NOC |
-| `MyResume.pdf` | Resume |
-| `AcademicTranscript.pdf` | Academic Transcript |
-| `Semester_Marksheet.pdf` | Marksheet |
-| `knockout_report.pdf` | No match |
-| `random_document.pdf` | No match |
-
-Only categories configured in the database checklist can be returned as matches.
-
-### Stage 2: Semantic Filename Matching
-
-If rule-based matching is inconclusive, the semantic matcher compares the filename stem (excluding `.pdf`, `.docx`, and other extensions) against descriptions of the categories configured in SQLite. It uses the `sentence-transformers/all-MiniLM-L6-v2` model. The semantic matcher does not open files or inspect their contents.
-
-The semantic matcher uses a similarity threshold and an ambiguity margin. A weak top score or close competing scores produces `needs_review` rather than forcing a category. Similarity scores are ranking signals, not calibrated probabilities or confidence percentages.
-
-### Example Fallback Behaviour
-
-A filename such as `My_College_Leaving_Document.pdf` may not contain an exact configured alias. The semantic stage can suggest a category based on the filename wording. If the result is ambiguous, the file remains `needs_review` for manual review.
-
-NOC is treated like every other configured category: it can be identified by the rule-based matcher or suggested by the semantic filename fallback. There is no NOC-specific content-reading path.
-
-### NOC Example
-
-For example:
+## Project structure
 
 ```text
-NOC.pdf
-    |
-    v
-Filename identifies NOC
-    |
-    v
-NOC exists in database checklist
-    |
-    v
-.pdf is an allowed extension
-    |
-    v
-Decision: matched
+DocVerify/
+├── services/
+│   ├── content_categories.py
+│   ├── content_match.py
+│   ├── document_reader.py
+│   ├── filename_match.py
+│   ├── requirement_evaluator.py
+│   ├── requirement_registry.py
+│   ├── requirement_schema.py
+│   ├── semantic_match.py
+│   ├── text_extractor.py
+│   └── val_service.py
+│
+├── storage/
+│   └── uploads/
+│
+├── tests/
+│   ├── test_content_extraction.py
+│   ├── test_content_match.py
+│   ├── test_filename_match.py
+│   ├── test_requirement_evaluator.py
+│   ├── test_requirement_schemas.py
+│   └── test_val_service_stage2.py
+│
+├── database.py
+├── frontend.py
+├── main.py
+├── models.py
+├── pyproject.toml
+├── uv.lock
+├── README.md
+└── .gitignore
 ```
 
-**Important:** NOC documents are not opened or read during this validation process. Semantic matching, when needed, analyses the filename only—not the document content.
+Local files such as `.venv/`, SQLite database files, uploaded documents, and caches are intentionally excluded from version control.
 
----
+## Technology stack
 
-## 🗄️ Database Design
-
-DOCVERIFY uses SQLite with SQLModel for database interaction.
-
-The database maintains:
-
-- Document requirements and permitted extensions.
-- Uploaded-file metadata.
-- Validation results and decisions.
-
-The `Requirements` table acts as the configurable checklist for supported document categories.
-
-The validation service retrieves the relevant checklist entry after a category has been confirmed. It then checks the uploaded file extension against that category's allowed formats. If classification remains inconclusive, the extension check is recorded as not evaluated because there is no confirmed category against which to apply an allowlist.
-
----
-
-## 📊 Validation Results
-
-| Decision | Meaning |
+| Component | Technology |
 |---|---|
-| `matched` | A category was confirmed by filename rules or semantic filename matching, and the extension is allowed |
-| `needs_review` | Filename classification is below threshold, ambiguous, or otherwise inconclusive; extension check is not evaluated |
-| `invalid` | File is missing, empty, or its extension is disallowed for the confirmed category |
-| `processing_failed` | Unexpected validation error |
+| Language | Python 3.12+ |
+| Backend API | FastAPI |
+| Frontend | Streamlit |
+| Database | SQLite |
+| ORM / models | SQLModel |
+| Schema validation | Pydantic |
+| Semantic matching | Sentence Transformers |
+| PDF extraction | pypdf |
+| DOCX extraction | python-docx |
+| API communication | Requests |
+| Environment and dependency management | uv |
+| Testing | Pytest |
 
-The dashboard displays validation counts, recent activity, detected or suggested categories, the classification method, matched filename terms or semantic similarity scores, category-allowed extensions, extension-check status, and validation reasons.
-
-Semantic similarity scores are not probabilities. They are used only to rank filename-to-category matches and determine whether a result is strong and distinct enough to confirm.
-
----
-
-## 🧪 Testing
-
-The project uses Pytest for automated testing.
-
-Tests currently cover:
-
-- **Filename matching (`tests/test_filename_match.py`):**
-  - Exact filename matches.
-  - Filename aliases.
-  - CamelCase filenames.
-  - Underscore and hyphen handling.
-  - Resume and academic document classification.
-  - False-positive prevention.
-  - Unknown filenames.
-  - Categories missing from the configured checklist.
-- **Content extraction & error handling (`tests/test_content_extraction.py`):**
-  - Text-based PDF extraction.
-  - DOCX extraction across paragraphs, tables, headers, and footers.
-  - Blank/scanned PDFs and empty DOCX files (`empty_or_scanned`).
-  - Encrypted PDFs (`encrypted`), corrupt files (`unreadable`), unsupported formats (`unsupported_format`), and missing files (`missing`).
-
-Run the test suite from the project root:
-
-```bash
-uv run --project . --with pytest pytest -v
-```
-
----
-
-## 💻 Installation & Setup
-
-### Prerequisites
-
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/)
-- Git
+## Setup
 
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/anshumansharma-cse/DocVerify
+git clone <your-repository-url>
 cd DocVerify
 ```
 
 ### 2. Install dependencies
 
+Install the project and development dependencies with uv:
+
 ```bash
-uv sync
+uv sync --all-groups
 ```
 
-### 3. Start the FastAPI backend
+This project requires Python 3.12 or newer.
+
+### 3. Initialise the database
+
+Run the database initialisation script:
+
+```bash
+uv run python database.py
+```
+
+Ensure the SQLite database contains the required document categories and their allowed extensions before uploading documents.
+
+### 4. Start the FastAPI backend
 
 ```bash
 uv run uvicorn main:app --reload
 ```
 
-Backend:
+The API runs locally at:
 
-http://127.0.0.1:8000
+- API root: `http://127.0.0.1:8000/`
+- Interactive API documentation: `http://127.0.0.1:8000/docs`
 
-API documentation:
+### 5. Start the Streamlit frontend
 
-http://127.0.0.1:8000/docs
-
-### 4. Start the Streamlit frontend
-
-Open another terminal in the project directory:
+In a separate terminal:
 
 ```bash
 uv run streamlit run frontend.py
 ```
 
-Dashboard:
+Open the local URL printed by Streamlit in your browser.
 
-http://localhost:8501
+## Running tests
 
----
+Run the complete test suite from the project root:
 
-## ⚠️ Current Limitations
-
-DocVerify is currently an MVP focused on filename-based document classification and file-format validation.
-
-- Classification depends on filename wording; semantic matching may still leave unfamiliar or ambiguous names for manual review.
-- The system does not inspect document contents in this stage.
-- The system does not verify document authenticity.
-- A correctly named file may contain incorrect or unrelated content and still pass filename-based validation.
-- Scanned PDFs, OCR, and image-based document recognition are not implemented in the current workflow.
-- Uploaded documents and SQLite databases are currently stored locally.
-- The current background-task implementation is intended for a lightweight MVP, not a distributed production workload.
-
-A `matched` result indicates that the filename classification stage confirmed a category and the file passed that category's extension check. It does not establish the authenticity or correctness of the document.
-
----
-
-## 🔮 Future Scope
-
-Potential improvements include:
-
-- Content-based verification for document categories where it is appropriate.
-- OCR integration for scanned PDFs and image documents.
-- Multilingual document recognition.
-- Configurable filename aliases through the database.
-- More advanced validation rules.
-- Detailed downloadable validation reports.
-- Authentication and role-based access control.
-- Cloud deployment and persistent storage.
-- Improved background processing and job management.
-- Automated integration and API testing.
-
----
-
-## 👨‍💻 Author
-
-**Anshuman Sharma**
-
-B.Tech — Computer Science and Engineering
-
-GitHub: [anshumansharma-cse](https://github.com/anshumansharma-cse)
-
-Developed as a practical project exploring Python backend engineering, rule-based automation, database-driven validation, and document-processing workflows.
-
----
-
-**DOCVERIFY — Making document validation smarter and more automated.**
+```bash
+uv run pytest -v
 ```
+
+Run an individual test module:
+
+```bash
+uv run pytest tests/test_filename_match.py -v
+```
+
+The test suite covers filename matching, content extraction and classification, requirement schemas, requirement evaluation, and integrated validation scenarios.
+
+## Current limitations and next steps
+
+- Requirement schemas are currently illustrative drafts and are not production policy.
+- Only text-based PDF and DOCX extraction is implemented. Scanned PDFs and image files require OCR or another suitable extraction path.
+- FastAPI `BackgroundTasks` is suitable for the current MVP, but a durable job queue may be needed for larger workloads.
+- Upload size limits, file-signature verification, authentication, authorization, and production resource controls should be added before public deployment.
+- Validation rules and requirement schemas need review against representative documents and approved business policies.
+- The application currently uses local file storage and SQLite; deployment may require managed storage and a production database.
+
+## Development notes
+
+- Do not commit `.env` files, local databases, uploaded documents, virtual environments, or secrets.
+- Keep category allowlists in the database rather than duplicating them across validation modules.
+- Keep filename classification, content identification, and requirement evaluation as separate stages.
+- Apply the same validation pipeline to all document categories, including NOC.
+- Prefer `needs_review` over an unsupported automated decision when evidence is ambiguous or incomplete.
+
+---
+
+**DocVerify** — document classification and requirement validation through a conservative, multi-stage automation pipeline.
