@@ -1,0 +1,353 @@
+import json
+from pathlib import Path
+
+import pytest
+from pypdf import PdfWriter
+from sqlmodel import Session, SQLModel, create_engine, select
+
+from models import Requirement, UploadedFile, ValResult
+from services import val_service
+
+
+def _build_text_pdf(path: Path, text: str) -> Path:
+    """Create a minimal single-page PDF containing extractable text."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT\n/F1 12 Tf\n72 720 Td\n({escaped}) Tj\nET\n".encode("latin-1")
+
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+        ),
+        (
+            f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("latin-1")
+            + stream
+            + b"endstream\nendobj\n"
+        ),
+        (
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 "
+            b"/BaseFont /Helvetica >>\nendobj\n"
+        ),
+    ]
+
+    header = b"%PDF-1.4\n"
+    offsets = []
+    body = bytearray(header)
+    for obj in objects:
+        offsets.append(len(body))
+        body.extend(obj)
+
+    xref_start = len(body)
+    body.extend(f"xref\n0 {len(objects) + 1}\n".encode("latin-1"))
+    body.extend(b"0000000000 65535 f \n")
+    for offset in offsets:
+        body.extend(f"{offset:010d} 00000 n \n".encode("latin-1"))
+
+    body.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_start}\n%%EOF\n"
+        ).encode("latin-1")
+    )
+    path.write_bytes(bytes(body))
+    return path
+
+
+@pytest.fixture()
+def isolated_db(tmp_path, monkeypatch):
+    """Create a temporary SQLite DB with seeded Requirements for pipeline tests."""
+    db_path = tmp_path / "stage2_test.db"
+    test_engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(test_engine)
+
+    requirements = [
+        Requirement(name="Resume", allowed_extensions=json.dumps([".pdf", ".docx", ".doc", ".jpg", ".jpeg", ".png"])),
+        Requirement(name="NOC", allowed_extensions=json.dumps([".pdf", ".docx"])),
+        Requirement(name="Academic Transcript", allowed_extensions=json.dumps([".pdf", ".docx"])),
+        Requirement(name="Marksheet", allowed_extensions=json.dumps([".pdf", ".jpg", ".jpeg", ".png"])),
+        Requirement(name="Degree / Provisional Certificate", allowed_extensions=json.dumps([".pdf", ".jpg", ".jpeg", ".png"])),
+        Requirement(name="Identity Proof", allowed_extensions=json.dumps([".pdf", ".jpg", ".jpeg"])),
+        Requirement(name="Experience / Internship Certificate", allowed_extensions=json.dumps([".pdf", ".docx", ".jpg", ".jpeg"])),
+    ]
+    with Session(test_engine) as session:
+        session.add_all(requirements)
+        session.commit()
+
+    monkeypatch.setattr(val_service, "engine", test_engine)
+    return test_engine
+
+
+def _insert_upload(engine, file_id: str, original_filename: str, file_path: Path):
+    with Session(engine) as session:
+        session.add(
+            UploadedFile(
+                id=file_id,
+                original_filename=original_filename,
+                stored_filename=file_path.name,
+                extension=file_path.suffix.lower(),
+                storage_path=str(file_path),
+                status="uploaded",
+            )
+        )
+        session.commit()
+
+
+def _fetch_latest_result(engine, file_id: str) -> tuple[UploadedFile, ValResult | None]:
+    with Session(engine) as session:
+        db_file = session.get(UploadedFile, file_id)
+        val_result = session.exec(
+            select(ValResult).where(ValResult.file_id == file_id)
+        ).first()
+        return db_file, val_result
+
+
+def _mock_content_classifier(monkeypatch, category: str | None, similarity: float = 0.82):
+    def _fake_classify(text: str, requirement_names: list[str]) -> dict:
+        return {
+            "content_detected_type": category,
+            "content_suggested_type": category or "Resume",
+            "content_method": "content_hybrid",
+            "content_similarity": similarity,
+            "ambiguity_margin": 0.25,
+            "matched_cues": ["cue_1", "cue_2"] if category else [],
+            "matches": [{"category": category or "Resume", "similarity": similarity}],
+            "decision_hint": "matched" if category else "needs_review",
+            "reason": (
+                f"Content identified as {category}."
+                if category
+                else "Content identification was inconclusive."
+            ),
+        }
+
+    monkeypatch.setattr(val_service, "classify_document_content", _fake_classify)
+
+
+def test_noc_pdf_runs_full_pipeline_and_matches_when_content_agrees(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "NOC.pdf",
+        "To Whom It May Concern No Objection Certificate Head of Department",
+    )
+    _insert_upload(isolated_db, "noc_valid", "NOC.pdf", pdf_path)
+
+    calls = {"read": 0, "classify": 0}
+    real_read = val_service.read_document
+
+    def _spy_read(path_str: str):
+        calls["read"] += 1
+        return real_read(path_str)
+
+    def _spy_classify(text: str, requirement_names: list[str]) -> dict:
+        calls["classify"] += 1
+        return {
+            "content_detected_type": "NOC",
+            "content_suggested_type": "NOC",
+            "content_method": "content_hybrid",
+            "content_similarity": 0.85,
+            "ambiguity_margin": 0.30,
+            "matched_cues": ["no_objection_phrase", "issuing_authority"],
+            "matches": [{"category": "NOC", "similarity": 0.85}],
+            "decision_hint": "matched",
+            "reason": "Content identified as NOC.",
+        }
+
+    monkeypatch.setattr(val_service, "read_document", _spy_read)
+    monkeypatch.setattr(val_service, "classify_document_content", _spy_classify)
+
+    val_service.validate_uploaded_file("noc_valid", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "noc_valid")
+
+    assert calls["read"] == 1
+    assert calls["classify"] == 1
+    assert db_file.status == "matched"
+    assert val_result.detected_type == "NOC"
+    assert val_result.decision == "matched"
+
+
+def test_noc_pdf_with_mismatched_content_returns_needs_review(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "NOC.pdf",
+        "Statement of Marks Subject Mathematics Marks Obtained 95 Total Marks 100",
+    )
+    _insert_upload(isolated_db, "noc_mismatch", "NOC.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Marksheet")
+
+    val_service.validate_uploaded_file("noc_mismatch", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "noc_mismatch")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["content_detected_type"] == "Marksheet"
+    assert "Marksheet" in details["reason"]
+
+
+def test_noc_pdf_with_corrupt_bytes_returns_needs_review(isolated_db, tmp_path):
+    pdf_path = tmp_path / "NOC.pdf"
+    pdf_path.write_bytes(b"corrupt non-pdf bytes")
+    _insert_upload(isolated_db, "noc_corrupt", "NOC.pdf", pdf_path)
+
+    val_service.validate_uploaded_file("noc_corrupt", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "noc_corrupt")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["extraction_status"] == "unreadable"
+
+
+def test_resume_pdf_agreement_matches(isolated_db, tmp_path, monkeypatch):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Resume.pdf",
+        "Anshuman Sharma Email a@b.com Work Experience Education Skills",
+    )
+    _insert_upload(isolated_db, "res_ok", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Resume", similarity=0.79)
+
+    val_service.validate_uploaded_file("res_ok", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "res_ok")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "matched"
+    assert val_result.detected_type == "Resume"
+    assert val_result.confidence is None  # Rule-based Stage 1 has no semantic filename score
+    assert details["content_validation"]["content_similarity"] == 0.79
+
+
+def test_resume_pdf_with_inconclusive_content_returns_needs_review(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Resume.pdf",
+        "This readable PDF does not clearly match any document category.",
+    )
+    _insert_upload(isolated_db, "res_weak", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, None, similarity=0.22)
+
+    val_service.validate_uploaded_file("res_weak", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "res_weak")
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+
+
+def test_inconclusive_filename_with_strong_noc_content_stays_needs_review(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Document1.pdf",
+        "To Whom It May Concern No Objection Certificate Head of Department",
+    )
+    _insert_upload(isolated_db, "doc1_noc", "Document1.pdf", pdf_path)
+    monkeypatch.setattr(
+        val_service,
+        "match_filename_semantically",
+        lambda filename, requirement_names: {
+            "detected_type": None,
+            "suggested_type": "NOC",
+            "best_similarity": 0.21,
+            "decision": "needs_review",
+            "matches": [{"category": "NOC", "similarity": 0.21}],
+            "reason": "Filename semantic similarity is below the required threshold.",
+        },
+    )
+    _mock_content_classifier(monkeypatch, "NOC", similarity=0.88)
+
+    val_service.validate_uploaded_file("doc1_noc", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "doc1_noc")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["content_detected_type"] == "NOC"
+    assert details["content_validation"]["content_suggested_type"] == "NOC"
+    assert "filename did not establish" in details["reason"].lower()
+
+
+def test_permitted_image_extension_unsupported_by_reader_returns_needs_review(
+    isolated_db, tmp_path
+):
+    img_path = tmp_path / "My_Resume.jpg"
+    img_path.write_bytes(b"\xff\xd8\xff\xe0dummy-jpeg")
+    _insert_upload(isolated_db, "res_jpg", "My_Resume.jpg", img_path)
+
+    val_service.validate_uploaded_file("res_jpg", str(img_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "res_jpg")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["extraction_status"] == "unsupported_format"
+
+
+def test_category_disallowed_extension_still_returns_invalid(
+    isolated_db, tmp_path
+):
+    docx_path = tmp_path / "Marksheet.docx"
+    docx_path.write_bytes(b"dummy docx bytes")
+    _insert_upload(isolated_db, "mark_docx", "Marksheet.docx", docx_path)
+
+    val_service.validate_uploaded_file("mark_docx", str(docx_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "mark_docx")
+
+    assert db_file.status == "invalid"
+    assert val_result.decision == "invalid"
+
+
+def test_scanned_and_encrypted_pdfs_return_needs_review(isolated_db, tmp_path):
+    scanned_path = tmp_path / "Resume.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    with scanned_path.open("wb") as handle:
+        writer.write(handle)
+    _insert_upload(isolated_db, "res_scan", "Resume.pdf", scanned_path)
+
+    val_service.validate_uploaded_file("res_scan", str(scanned_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "res_scan")
+    assert db_file.status == "needs_review"
+    assert json.loads(val_result.reasons)["content_validation"]["extraction_status"] == "empty_or_scanned"
+
+    enc_path = tmp_path / "Transcript.pdf"
+    enc_writer = PdfWriter()
+    enc_writer.add_blank_page(width=612, height=792)
+    enc_writer.encrypt("pw123")
+    with enc_path.open("wb") as handle:
+        enc_writer.write(handle)
+    _insert_upload(isolated_db, "enc_pdf", "Transcript.pdf", enc_path)
+
+    val_service.validate_uploaded_file("enc_pdf", str(enc_path))
+    db_file2, val_result2 = _fetch_latest_result(isolated_db, "enc_pdf")
+    assert db_file2.status == "needs_review"
+    assert json.loads(val_result2.reasons)["content_validation"]["extraction_status"] == "encrypted"
+
+
+def test_processing_failed_does_not_create_val_result(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(tmp_path / "Resume.pdf", "Resume content")
+    _insert_upload(isolated_db, "fail_case", "Resume.pdf", pdf_path)
+
+    monkeypatch.setattr(
+        val_service,
+        "match_filename",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    val_service.validate_uploaded_file("fail_case", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "fail_case")
+
+    assert db_file.status == "processing_failed"
+    assert val_result is None

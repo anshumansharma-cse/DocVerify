@@ -578,6 +578,31 @@ else:
                         "**Validation reason:**",
                         details.get("reason", "Not available"),
                     )
+
+                    content_info = details.get("content_validation")
+                    if isinstance(content_info, dict) and content_info.get("executed"):
+                        st.markdown("---")
+                        st.write("**Content Identification (Phase 2A)**")
+                        st.write(
+                            "**Extraction status:**",
+                            f"{content_info.get('extraction_status', 'unknown')} "
+                            f"({content_info.get('characters', 0)} chars)",
+                        )
+                        st.write(
+                            "**Content identified category:**",
+                            content_info.get("content_detected_type") or "Not identified",
+                        )
+                        content_suggested = content_info.get("content_suggested_type")
+                        if content_suggested:
+                            st.write("**Content suggested category:**", content_suggested)
+                        content_sim = content_info.get("content_similarity")
+                        if content_sim is not None:
+                            st.write("**Content semantic similarity:**", f"{content_sim:.4f}")
+                        matched_cues = content_info.get("matched_cues") or []
+                        if matched_cues:
+                            st.write("**Matched content cues:**", ", ".join(matched_cues))
+                        if content_info.get("content_reason"):
+                            st.write("**Content reason:**", content_info.get("content_reason"))
                 else:
                     st.info(
                         "Validation is pending or no structured "

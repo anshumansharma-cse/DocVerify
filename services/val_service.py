@@ -8,6 +8,8 @@ from sqlmodel import Session, select
 from database import engine
 from models import UploadedFile, ValResult, Requirement
 
+from services.content_match import classify_document_content
+from services.document_reader import read_document
 from services.filename_match import match_filename
 from services.semantic_match import match_filename_semantically
 
@@ -55,18 +57,74 @@ def find_requirement(
     )
 
 
+def _reconcile_stage1_and_stage2(
+    stage1_detected_type: str | None,
+    stage1_decision: str,
+    stage1_reason: str,
+    content_result: dict,
+) -> tuple[str | None, str, str]:
+    """Conservatively reconcile Stage 1 (filename) and Stage 2A (content) signals."""
+    content_detected = content_result.get("content_detected_type")
+    content_reason = content_result.get("reason", "")
+
+    if stage1_detected_type is not None:
+        if content_detected == stage1_detected_type and stage1_decision == "matched":
+            return (
+                stage1_detected_type,
+                "matched",
+                f"{stage1_reason} Content confirmed {content_detected}.",
+            )
+
+        if content_detected is not None and content_detected != stage1_detected_type:
+            return (
+                None,
+                "needs_review",
+                (
+                    f"Filename matched {stage1_detected_type}, but document content "
+                    f"identified {content_detected}. Manual review required."
+                ),
+            )
+
+        if stage1_decision == "needs_review":
+            return None, "needs_review", stage1_reason
+
+        return (
+            None,
+            "needs_review",
+            (
+                f"Filename matched {stage1_detected_type}, but content identification "
+                f"was inconclusive ({content_reason}). Manual review required."
+            ),
+        )
+
+    if content_detected is not None:
+        return (
+            None,
+            "needs_review",
+            (
+                f"Content identified {content_detected}, but filename did not "
+                "establish the category. Manual review required."
+            ),
+        )
+
+    return (
+        None,
+        "needs_review",
+        stage1_reason
+        or "Unable to identify a document category from filename or content. Manual review required.",
+    )
+
+
 def validate_uploaded_file(file_id: str, file_path: str):
     """
-    Hybrid filename validation.
+    Two-stage document validation (Stage 1 filename + Stage 2A content identification).
 
     1. Check file integrity.
     2. Attempt rule-based filename matching.
     3. If inconclusive, attempt semantic filename matching.
-    4. Validate the identified category's allowed extension.
-    5. Save the validation result.
-
-    This stage uses filenames only.
-    Document contents are NOT read or extracted.
+    4. Validate the identified filename category's allowed extension.
+    5. Run Phase 2A extraction and content identification uniformly for all files.
+    6. Reconcile filename and content signals conservatively and save the result.
     """
 
     logger.info("Starting validation: %s", file_id)
@@ -105,6 +163,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
             similarity = None
             matches = []
             allowed_extensions = []
+            content_validation = None
 
             decision = "needs_review"
             reason = ""
@@ -295,7 +354,75 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         "from the filename. Manual review required."
                     )
 
-            # 7. Save validation details.
+                # 7. Phase 2A: Content-based document identification
+                # Run uniformly for all non-invalid files (including NOC.pdf).
+                if decision != "invalid":
+                    doc_info = read_document(str(path))
+                    if doc_info["status"] != "ok":
+                        detected_type = None
+                        decision = "needs_review"
+                        reason = doc_info["error"] or (
+                            "Document content could not be extracted. "
+                            "Manual review required."
+                        )
+                        content_validation = {
+                            "executed": True,
+                            "extraction_status": doc_info["status"],
+                            "characters": doc_info["characters"],
+                            "word_count": doc_info["word_count"],
+                            "content_detected_type": None,
+                            "content_suggested_type": None,
+                            "content_method": None,
+                            "content_similarity": None,
+                            "ambiguity_margin": None,
+                            "matched_cues": [],
+                            "content_matches": [],
+                            "content_reason": reason,
+                        }
+                    else:
+                        try:
+                            content_result = classify_document_content(
+                                text=doc_info["text"],
+                                requirement_names=requirement_names,
+                            )
+                        except Exception as exc:
+                            logger.exception(
+                                "Content identification failed for %s",
+                                file_id,
+                            )
+                            content_result = {
+                                "content_detected_type": None,
+                                "content_suggested_type": None,
+                                "content_method": "content_hybrid",
+                                "content_similarity": None,
+                                "ambiguity_margin": None,
+                                "matched_cues": [],
+                                "matches": [],
+                                "reason": f"Content identification could not be completed: {exc}",
+                            }
+
+                        detected_type, decision, reason = _reconcile_stage1_and_stage2(
+                            stage1_detected_type=detected_type,
+                            stage1_decision=decision,
+                            stage1_reason=reason,
+                            content_result=content_result,
+                        )
+                        content_validation = {
+                            "executed": True,
+                            "extraction_status": doc_info["status"],
+                            "characters": doc_info["characters"],
+                            "word_count": doc_info["word_count"],
+                            "content_detected_type": content_result.get("content_detected_type"),
+                            "content_suggested_type": content_result.get("content_suggested_type"),
+                            "content_method": content_result.get("content_method"),
+                            "content_similarity": content_result.get("content_similarity"),
+                            "ambiguity_margin": content_result.get("ambiguity_margin"),
+                            "matched_cues": content_result.get("matched_cues", []),
+                            "content_matches": content_result.get("matches", []),
+                            "content_reason": content_result.get("reason"),
+                        }
+
+            # 8. Save validation details.
             validation_details = {
                 "validation_method": validation_method,
                 "matched_alias": matched_alias,
@@ -305,6 +432,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 "similarity": similarity,
                 "matches": matches,
                 "reason": reason,
+                "content_validation": content_validation,
             }
 
             validation = ValResult(
