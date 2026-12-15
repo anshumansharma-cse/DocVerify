@@ -35,9 +35,6 @@ env/
 storage/uploads/*
 !storage/uploads/.gitkeep
 
-# Tests
-tests/
-
 # Logs
 *.log
 

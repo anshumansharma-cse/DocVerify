@@ -54,14 +54,17 @@ DOCVERIFY/
 │
 ├── services/
 │   ├── __init__.py
+│   ├── document_reader.py
 │   ├── filename_match.py
 │   ├── semantic_match.py
+│   ├── text_extractor.py
 │   └── val_service.py
 │
 ├── storage/
 │   └── uploads/
 │
 ├── tests/
+│   ├── test_content_extraction.py
 │   └── test_filename_match.py
 │
 ├── main.py
@@ -88,8 +91,11 @@ DOCVERIFY/
 | `models.py` | SQLModel database table definitions |
 | `services/filename_match.py` | Deterministic filename normalisation and rule-based category matching |
 | `services/semantic_match.py` | Filename-only semantic classification fallback; compares filename stems with configured category descriptions |
+| `services/text_extractor.py` | Text extraction for text-based PDF and DOCX (paragraphs, tables, headers, footers) with typed extraction errors (Phase 1 preparation; not yet wired into validation) |
+| `services/document_reader.py` | Safe document-reading wrapper returning extracted text, metadata, and structured error/empty statuses (Phase 1 preparation; not yet wired into validation) |
 | `services/val_service.py` | Orchestrates both filename-classification stages, category-specific extension checks, and result persistence |
 | `tests/test_filename_match.py` | Automated tests for filename matching |
+| `tests/test_content_extraction.py` | Automated tests for PDF/DOCX text extraction and structured extraction error handling |
 | `test.db` | Active SQLite database |
 | `test_backup.db` | Database backup |
 
@@ -280,16 +286,22 @@ Semantic similarity scores are not probabilities. They are used only to rank fil
 
 The project uses Pytest for automated testing.
 
-Tests currently cover the rule-based filename matcher, including:
+Tests currently cover:
 
-- Exact filename matches.
-- Filename aliases.
-- CamelCase filenames.
-- Underscore and hyphen handling.
-- Resume and academic document classification.
-- False-positive prevention.
-- Unknown filenames.
-- Categories missing from the configured checklist.
+- **Filename matching (`tests/test_filename_match.py`):**
+  - Exact filename matches.
+  - Filename aliases.
+  - CamelCase filenames.
+  - Underscore and hyphen handling.
+  - Resume and academic document classification.
+  - False-positive prevention.
+  - Unknown filenames.
+  - Categories missing from the configured checklist.
+- **Content extraction & error handling (`tests/test_content_extraction.py`):**
+  - Text-based PDF extraction.
+  - DOCX extraction across paragraphs, tables, headers, and footers.
+  - Blank/scanned PDFs and empty DOCX files (`empty_or_scanned`).
+  - Encrypted PDFs (`encrypted`), corrupt files (`unreadable`), unsupported formats (`unsupported_format`), and missing files (`missing`).
 
 Run the test suite from the project root:
 
