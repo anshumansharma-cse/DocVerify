@@ -214,3 +214,85 @@ def test_unknown_category_lookup_returns_none_and_not_found():
     assert status["found"] is False
     assert status["eligible_for_evaluation"] is False
     assert status["schema_status"] is None
+
+
+def test_field_spec_supports_evidence_specs_with_all_and_any():
+    data = _valid_schema_dict(
+        mandatory_fields=[
+            {
+                "field_id": "dob",
+                "label": "Date of Birth",
+                "evidence_combination": "all",
+                "evidence_specs": [
+                    {"evidence_type": "keyword", "patterns": ["date of birth", "dob"]},
+                    {"evidence_type": "date", "patterns": [r"\b\d{2}/\d{2}/\d{4}\b"]},
+                ],
+            },
+            {
+                "field_id": "contact",
+                "label": "Contact",
+                "evidence_combination": "any",
+                "evidence_specs": [
+                    {"evidence_type": "keyword", "patterns": ["email"]},
+                    {"evidence_type": "keyword", "patterns": ["phone"]},
+                ],
+            },
+        ]
+    )
+    schema = CategoryRequirementSchema.model_validate(data)
+    assert len(schema.mandatory_fields[0].resolved_evidence_specs()) == 2
+    assert schema.mandatory_fields[0].evidence_combination == "all"
+    assert schema.mandatory_fields[1].evidence_combination == "any"
+
+
+def test_field_spec_rejects_both_evidence_and_evidence_specs():
+    data = _valid_schema_dict(
+        mandatory_fields=[
+            {
+                "field_id": "conflict",
+                "label": "Conflict",
+                "evidence": {"evidence_type": "keyword", "patterns": ["foo"]},
+                "evidence_specs": [{"evidence_type": "keyword", "patterns": ["bar"]}],
+            }
+        ]
+    )
+
+    with pytest.raises(ValidationError, match="cannot specify both"):
+        CategoryRequirementSchema.model_validate(data)
+
+
+def test_conditional_rule_rejects_self_or_chained_conditional_target():
+    self_ref = _valid_schema_dict(
+        conditional_rules=[
+            {
+                "rule_id": "self_ref",
+                "trigger": {"trigger_type": "field_present", "target": "cond_field"},
+                "then_require_fields": [
+                    {"field_id": "cond_field", "label": "Conditional Field"}
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ValidationError, match="independently evaluated fields"):
+        CategoryRequirementSchema.model_validate(self_ref)
+
+    chained = _valid_schema_dict(
+        conditional_rules=[
+            {
+                "rule_id": "rule_1",
+                "trigger": {"trigger_type": "field_present", "target": "roll_number"},
+                "then_require_fields": [
+                    {"field_id": "cond_a", "label": "Cond A"}
+                ],
+            },
+            {
+                "rule_id": "rule_2",
+                "trigger": {"trigger_type": "field_present", "target": "cond_a"},
+                "then_require_fields": [
+                    {"field_id": "cond_b", "label": "Cond B"}
+                ],
+            },
+        ]
+    )
+    with pytest.raises(ValidationError, match="independently evaluated fields"):
+        CategoryRequirementSchema.model_validate(chained)

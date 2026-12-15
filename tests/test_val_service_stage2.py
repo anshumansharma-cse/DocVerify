@@ -7,6 +7,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from models import Requirement, UploadedFile, ValResult
 from services import val_service
+from services.requirement_schema import CategoryRequirementSchema
 
 
 def _build_text_pdf(path: Path, text: str) -> Path:
@@ -162,12 +163,18 @@ def test_noc_pdf_runs_full_pipeline_and_matches_when_content_agrees(
 
     val_service.validate_uploaded_file("noc_valid", str(pdf_path))
     db_file, val_result = _fetch_latest_result(isolated_db, "noc_valid")
+    details = json.loads(val_result.reasons)
 
     assert calls["read"] == 1
     assert calls["classify"] == 1
-    assert db_file.status == "matched"
+    # NOC schema is draft -> requirement evaluation returns needs_review
+    # but category is preserved per category preservation rule
+    assert db_file.status == "needs_review"
     assert val_result.detected_type == "NOC"
-    assert val_result.decision == "matched"
+    assert val_result.decision == "needs_review"
+    assert "requirement_evaluation" in details
+    assert details["requirement_evaluation"]["category"] == "NOC"
+    assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "draft"
 
 
 def test_noc_pdf_with_mismatched_content_returns_needs_review(
@@ -218,10 +225,122 @@ def test_resume_pdf_agreement_matches(isolated_db, tmp_path, monkeypatch):
     db_file, val_result = _fetch_latest_result(isolated_db, "res_ok")
     details = json.loads(val_result.reasons)
 
-    assert db_file.status == "matched"
+    # Resume schema is draft -> requirement evaluation returns needs_review
+    # but category is preserved per category preservation rule
+    assert db_file.status == "needs_review"
     assert val_result.detected_type == "Resume"
-    assert val_result.confidence is None  # Rule-based Stage 1 has no semantic filename score
+    assert val_result.decision == "needs_review"
     assert details["content_validation"]["content_similarity"] == 0.79
+    assert "requirement_evaluation" in details
+    assert details["requirement_evaluation"]["category"] == "Resume"
+    assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "draft"
+
+
+def test_eligible_schema_missing_from_registry_returns_needs_review(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Resume.pdf",
+        "Anshuman Sharma Email a@b.com Work Experience Education Skills",
+    )
+    _insert_upload(isolated_db, "resume_schema_missing", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Resume")
+    monkeypatch.setattr(
+        val_service,
+        "get_schema_lookup_status",
+        lambda category: {
+            "found": True,
+            "eligible_for_evaluation": True,
+            "schema_status": "active",
+            "reason": "",
+        },
+    )
+    monkeypatch.setattr(
+        val_service,
+        "get_requirement_schema",
+        lambda category, active_only: None,
+    )
+
+    val_service.validate_uploaded_file("resume_schema_missing", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(
+        isolated_db, "resume_schema_missing"
+    )
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type == "Resume"
+    assert details["requirement_evaluation"]["category"] == "Resume"
+    assert "Active schema not found" in details["requirement_evaluation"]["error"]
+
+
+def test_requirement_evaluation_persists_only_redacted_bounded_snippets(
+    isolated_db, tmp_path, monkeypatch
+):
+    extracted_text = (
+        "Resume FULL_DOCUMENT_SECRET Contact john.doe@example.com "
+        "Reference 12345678"
+    )
+    pdf_path = _build_text_pdf(tmp_path / "Resume.pdf", extracted_text)
+    _insert_upload(isolated_db, "resume_privacy", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Resume")
+    schema = CategoryRequirementSchema.model_validate(
+        {
+            "category": "Resume",
+            "schema_version": "1.0.0",
+            "schema_status": "active",
+            "mandatory_fields": [
+                {
+                    "field_id": "email",
+                    "label": "Email",
+                    "evidence": {
+                        "evidence_type": "regex",
+                        "patterns": [r"[A-Za-z0-9._%+-]+@example\.com"],
+                    },
+                },
+                {
+                    "field_id": "reference",
+                    "label": "Reference",
+                    "evidence": {
+                        "evidence_type": "regex",
+                        "patterns": [r"\d{8}"],
+                    },
+                },
+            ],
+        }
+    )
+    monkeypatch.setattr(
+        val_service,
+        "get_schema_lookup_status",
+        lambda category: {
+            "found": True,
+            "eligible_for_evaluation": True,
+            "schema_status": "active",
+            "reason": "",
+        },
+    )
+    monkeypatch.setattr(
+        val_service,
+        "get_requirement_schema",
+        lambda category, active_only: schema,
+    )
+
+    val_service.validate_uploaded_file("resume_privacy", str(pdf_path))
+    _, val_result = _fetch_latest_result(isolated_db, "resume_privacy")
+    details = json.loads(val_result.reasons)
+    requirement_evaluation = details["requirement_evaluation"]
+    snippets = [
+        snippet
+        for field in requirement_evaluation["field_evaluations"]
+        for snippet in field["evidence_snippets"]
+    ]
+
+    assert extracted_text not in val_result.reasons
+    assert "FULL_DOCUMENT_SECRET" not in val_result.reasons
+    assert snippets
+    assert any("[REDACTED]@example.com" in snippet for snippet in snippets)
+    assert any("[REDACTED]" in snippet for snippet in snippets)
+    assert all(len(snippet) <= 120 for snippet in snippets)
 
 
 def test_resume_pdf_with_inconclusive_content_returns_needs_review(
