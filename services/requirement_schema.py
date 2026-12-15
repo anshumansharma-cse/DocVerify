@@ -73,6 +73,14 @@ class FieldSpec(BaseModel):
     description: str = ""
     aliases: list[str] = Field(default_factory=list)
     evidence: EvidenceSpec | None = None
+    evidence_specs: list[EvidenceSpec] = Field(default_factory=list)
+    evidence_combination: Literal["all", "any"] = "all"
+
+    def resolved_evidence_specs(self) -> list[EvidenceSpec]:
+        """Return effective list of EvidenceSpec items for this field."""
+        if self.evidence is not None:
+            return [self.evidence]
+        return list(self.evidence_specs)
 
     @model_validator(mode="after")
     def _normalize_fields(self) -> "FieldSpec":
@@ -80,6 +88,11 @@ class FieldSpec(BaseModel):
         self.label = self.label.strip()
         if not self.field_id or not self.label:
             raise ValueError("field_id and label must not be blank.")
+        if self.evidence is not None and self.evidence_specs:
+            raise ValueError(
+                f"FieldSpec '{self.field_id}' cannot specify both "
+                "'evidence' and 'evidence_specs'."
+            )
         return self
 
 
@@ -176,21 +189,29 @@ class CategoryRequirementSchema(BaseModel):
         self.schema_version = self.schema_version.strip()
 
         seen_field_ids: set[str] = set()
-        all_fields: list[FieldSpec] = [
+        independent_fields: list[FieldSpec] = [
             *self.mandatory_fields,
             *self.optional_fields,
         ]
         for group in self.alternative_groups:
-            all_fields.extend(group.options)
-        for rule in self.conditional_rules:
-            all_fields.extend(rule.then_require_fields)
+            independent_fields.extend(group.options)
 
-        for field in all_fields:
+        for field in independent_fields:
             if field.field_id in seen_field_ids:
                 raise ValueError(
                     f"Duplicate field_id '{field.field_id}' in schema for '{self.category}'."
                 )
             seen_field_ids.add(field.field_id)
+
+        independent_field_ids = set(seen_field_ids)
+
+        for rule in self.conditional_rules:
+            for field in rule.then_require_fields:
+                if field.field_id in seen_field_ids:
+                    raise ValueError(
+                        f"Duplicate field_id '{field.field_id}' in schema for '{self.category}'."
+                    )
+                seen_field_ids.add(field.field_id)
 
         seen_group_ids: set[str] = set()
         for group in self.alternative_groups:
@@ -210,7 +231,13 @@ class CategoryRequirementSchema(BaseModel):
 
             if rule.trigger.trigger_type == "field_present":
                 target_id = rule.trigger.target
-                if target_id not in seen_field_ids:
+                if target_id not in independent_field_ids:
+                    if target_id in seen_field_ids:
+                        raise ValueError(
+                            f"ConditionalRule '{rule.rule_id}' cannot reference conditional "
+                            f"field_id '{target_id}'; only independently evaluated fields "
+                            "are permitted."
+                        )
                     raise ValueError(
                         f"ConditionalRule '{rule.rule_id}' references unknown "
                         f"field_id '{target_id}'."

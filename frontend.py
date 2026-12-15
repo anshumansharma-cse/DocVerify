@@ -603,6 +603,61 @@ else:
                             st.write("**Matched content cues:**", ", ".join(matched_cues))
                         if content_info.get("content_reason"):
                             st.write("**Content reason:**", content_info.get("content_reason"))
+
+                    requirement_eval = details.get("requirement_evaluation")
+                    if isinstance(requirement_eval, dict):
+                        st.markdown("---")
+                        st.write("**Requirement Evaluation (Phase 2C)**")
+                        if requirement_eval.get("error"):
+                            st.write("**Status:**", requirement_eval["error"])
+                        elif requirement_eval.get("schema_lookup"):
+                            lookup = requirement_eval["schema_lookup"]
+                            st.write(
+                                "**Detected category:**",
+                                requirement_eval.get("category", "Not identified"),
+                            )
+                            st.write(
+                                "**Requirement schema:**",
+                                lookup.get("schema_status") or "not configured",
+                            )
+                            if lookup.get("reason"):
+                                st.write("**Schema reason:**", lookup["reason"])
+                        else:
+                            st.write(
+                                "**Detected category:**",
+                                requirement_eval.get("category", "Not identified"),
+                            )
+                            st.write(
+                                "**Requirement decision:**",
+                                requirement_eval.get("overall_decision", "unknown"),
+                            )
+                            if requirement_eval.get("overall_reason"):
+                                st.write(
+                                    "**Requirement summary:**",
+                                    requirement_eval["overall_reason"],
+                                )
+                            problem_fields = [
+                                fe
+                                for fe in requirement_eval.get("field_evaluations", [])
+                                if fe.get("outcome") in ("missing", "uncertain")
+                            ]
+                            for fe in problem_fields[:5]:
+                                st.write(
+                                    f"- **{fe.get('label', fe.get('field_id'))}** "
+                                    f"({fe.get('outcome')}): {fe.get('reason')}"
+                                )
+                            problem_groups = [
+                                ge
+                                for ge in requirement_eval.get(
+                                    "alternative_group_evaluations", []
+                                )
+                                if ge.get("outcome") in ("missing", "uncertain")
+                            ]
+                            for ge in problem_groups[:5]:
+                                st.write(
+                                    f"- **{ge.get('label', ge.get('group_id'))}** "
+                                    f"({ge.get('outcome')}): {ge.get('reason')}"
+                                )
                 else:
                     st.info(
                         "Validation is pending or no structured "

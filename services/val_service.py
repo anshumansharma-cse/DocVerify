@@ -11,6 +11,8 @@ from models import UploadedFile, ValResult, Requirement
 from services.content_match import classify_document_content
 from services.document_reader import read_document
 from services.filename_match import match_filename
+from services.requirement_evaluator import evaluate_requirements
+from services.requirement_registry import get_requirement_schema, get_schema_lookup_status
 from services.semantic_match import match_filename_semantically
 
 
@@ -164,6 +166,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
             matches = []
             allowed_extensions = []
             content_validation = None
+            requirement_evaluation = None
 
             decision = "needs_review"
             reason = ""
@@ -173,11 +176,17 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
                 decision = "invalid"
                 reason = "Uploaded file is missing."
+                requirement_evaluation = {
+                    "error": "File integrity check failed: file missing.",
+                }
 
             elif path.stat().st_size == 0:
 
                 decision = "invalid"
                 reason = "Uploaded file is empty."
+                requirement_evaluation = {
+                    "error": "File integrity check failed: file empty.",
+                }
 
             else:
 
@@ -273,6 +282,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "Semantic filename matching could not "
                             f"be completed: {exc}"
                         )
+                        requirement_evaluation = {
+                            "error": f"Semantic filename matching failed: {exc}",
+                        }
 
                 # 6. Category-specific extension validation.
                 # Only a confirmed category gets a final
@@ -294,6 +306,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "Identified category does not exist "
                             "in the configured checklist."
                         )
+                        requirement_evaluation = {
+                            "error": "Identified category not found in checklist.",
+                        }
 
                     else:
 
@@ -310,6 +325,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 f"configured for {requirement.name}. "
                                 "Manual review required."
                             )
+                            requirement_evaluation = {
+                                "error": f"No valid extension allowlist for {requirement.name}.",
+                            }
 
                         elif extension not in allowed_extensions:
 
@@ -321,6 +339,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 f"Allowed formats: "
                                 f"{', '.join(allowed_extensions)}."
                             )
+                            requirement_evaluation = {
+                                "error": f"Extension {extension} not allowed for {requirement.name}.",
+                            }
 
                         elif decision == "matched":
 
@@ -353,6 +374,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         "Unable to identify a document category "
                         "from the filename. Manual review required."
                     )
+                    requirement_evaluation = {
+                        "error": "No document category identified from filename.",
+                    }
 
                 # 7. Phase 2A: Content-based document identification
                 # Run uniformly for all non-invalid files (including NOC.pdf).
@@ -379,6 +403,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "content_matches": [],
                             "content_reason": reason,
                         }
+                        requirement_evaluation = {
+                            "error": f"Content extraction failed: {doc_info['status']}",
+                        }
                     else:
                         try:
                             content_result = classify_document_content(
@@ -399,6 +426,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 "matched_cues": [],
                                 "matches": [],
                                 "reason": f"Content identification could not be completed: {exc}",
+                            }
+                            requirement_evaluation = {
+                                "error": f"Content identification failed: {exc}",
                             }
 
                         detected_type, decision, reason = _reconcile_stage1_and_stage2(
@@ -422,7 +452,70 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "content_reason": content_result.get("reason"),
                         }
 
-            # 8. Save validation details.
+                # 8. Phase 2C: Requirement Evaluation Engine
+                # Only evaluate if Phase 2A successfully identified a category
+                # and previous stages did not result in "invalid".
+                if detected_type is not None and decision != "invalid":
+                    schema_lookup = get_schema_lookup_status(detected_type)
+                    if schema_lookup["eligible_for_evaluation"]:
+                        schema = get_requirement_schema(detected_type, active_only=True)
+                        if schema is not None:
+                            try:
+                                eval_result = evaluate_requirements(
+                                    schema=schema,
+                                    document_text=doc_info["text"],
+                                )
+                                requirement_evaluation = eval_result.to_dict()
+
+                                # Reconcile requirement evaluation with overall decision
+                                if eval_result.overall_decision == "needs_review":
+                                    # Preserve detected_type per category preservation rule
+                                    decision = "needs_review"
+                                    reason = (
+                                        f"{reason} Requirement evaluation: "
+                                        f"{eval_result.overall_reason}"
+                                    )
+                                elif eval_result.overall_decision == "matched":
+                                    # Requirements satisfied - decision stays as reconciled
+                                    reason = (
+                                        f"{reason} Requirement evaluation passed."
+                                    )
+                            except Exception as exc:
+                                logger.exception(
+                                    "Requirement evaluation failed for %s",
+                                    file_id,
+                                )
+                                requirement_evaluation = {
+                                    "error": f"Requirement evaluation could not be completed: {exc}",
+                                    "category": detected_type,
+                                }
+                                decision = "needs_review"
+                                reason = (
+                                    f"{reason} Requirement evaluation error: {exc}"
+                                )
+                        else:
+                            requirement_evaluation = {
+                                "error": "Active schema not found after eligibility check.",
+                                "category": detected_type,
+                            }
+                            decision = "needs_review"
+                            reason = (
+                                f"{reason} Active requirement schema could not be "
+                                "retrieved after eligibility check."
+                            )
+                    else:
+                        # Schema is draft, disabled, or missing - preserve category, needs_review
+                        requirement_evaluation = {
+                            "schema_lookup": schema_lookup,
+                            "category": detected_type,
+                        }
+                        decision = "needs_review"
+                        reason = (
+                            f"{reason} Requirement schema not eligible for evaluation: "
+                            f"{schema_lookup['reason']}"
+                        )
+
+            # 9. Save validation details.
             validation_details = {
                 "validation_method": validation_method,
                 "matched_alias": matched_alias,
@@ -433,6 +526,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 "matches": matches,
                 "reason": reason,
                 "content_validation": content_validation,
+                "requirement_evaluation": requirement_evaluation,
             }
 
             validation = ValResult(
