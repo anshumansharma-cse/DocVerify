@@ -167,11 +167,11 @@ def test_noc_pdf_runs_full_pipeline_and_matches_when_content_agrees(
 
     assert calls["read"] == 1
     assert calls["classify"] == 1
-    # NOC schema is draft -> requirement evaluation returns needs_review
-    # but category is preserved per category preservation rule
-    assert db_file.status == "needs_review"
+    # NOC schema is draft -> diagnostics only; the decision must not depend
+    # on requirement schemas (Phase 2C is out of the validation workflow).
+    assert db_file.status == "matched"
     assert val_result.detected_type == "NOC"
-    assert val_result.decision == "needs_review"
+    assert val_result.decision == "matched"
     assert "requirement_evaluation" in details
     assert details["requirement_evaluation"]["category"] == "NOC"
     assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "draft"
@@ -198,6 +198,108 @@ def test_noc_pdf_with_mismatched_content_returns_needs_review(
     assert "Marksheet" in details["reason"]
 
 
+@pytest.mark.parametrize(
+    ("content_category", "filename"),
+    [
+        ("Resume", "NOC.pdf"),
+        ("NOC", "Resume.pdf"),
+        ("Marksheet", "Resume.pdf"),
+        ("Resume", "Marksheet.pdf"),
+        ("Academic Transcript", "Marksheet.pdf"),
+        ("Marksheet", "Academic_Transcript.pdf"),
+        ("Identity Proof", "Academic_Transcript.pdf"),
+        ("Academic Transcript", "Identity_Proof.pdf"),
+        ("Experience / Internship Certificate", "Identity_Proof.pdf"),
+        ("Identity Proof", "Experience_Certificate.pdf"),
+        ("Degree / Provisional Certificate", "Experience_Certificate.pdf"),
+        ("Experience / Internship Certificate", "Degree_Certificate.pdf"),
+        ("NOC", "Degree_Certificate.pdf"),
+        ("Degree / Provisional Certificate", "NOC.pdf"),
+    ],
+)
+def test_filename_content_mismatch_across_categories_needs_review(
+    isolated_db, tmp_path, monkeypatch, content_category, filename
+):
+    pdf_path = _build_text_pdf(tmp_path / filename, "Synthetic readable document.")
+    file_id = f"mismatch_{filename.split('.')[0]}_{content_category}".lower()
+    file_id = file_id.replace(" / ", "_").replace(" ", "_")
+    _insert_upload(isolated_db, file_id, filename, pdf_path)
+    _mock_content_classifier(monkeypatch, content_category)
+
+    val_service.validate_uploaded_file(file_id, str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, file_id)
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["content_detected_type"] == content_category
+
+
+def test_conflicting_filename_aliases_do_not_override_content_mismatch(
+    isolated_db, tmp_path, monkeypatch
+):
+    filename = "16_mismatch_noc_filename_resume_content.docx"
+    file_path = tmp_path / filename
+    file_path.write_bytes(b"synthetic test document")
+    _insert_upload(isolated_db, "mixed_filename", filename, file_path)
+    monkeypatch.setattr(
+        val_service,
+        "read_document",
+        lambda path: {
+            "status": "ok",
+            "text": "Resume content.",
+            "characters": 14,
+            "word_count": 2,
+        },
+    )
+    monkeypatch.setattr(
+        val_service,
+        "match_filename_semantically",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("ambiguous rule matches must not use semantic fallback")
+        ),
+    )
+    _mock_content_classifier(monkeypatch, "Resume")
+
+    val_service.validate_uploaded_file("mixed_filename", str(file_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "mixed_filename")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["content_detected_type"] == "Resume"
+
+
+def test_content_mismatch_overrides_category_extension_invalid(
+    isolated_db, tmp_path, monkeypatch
+):
+    file_path = tmp_path / "Marksheet.docx"
+    file_path.write_bytes(b"synthetic test document")
+    _insert_upload(isolated_db, "mark_docx_mismatch", "Marksheet.docx", file_path)
+    monkeypatch.setattr(
+        val_service,
+        "read_document",
+        lambda path: {
+            "status": "ok",
+            "text": "Resume content.",
+            "characters": 14,
+            "word_count": 2,
+        },
+    )
+    _mock_content_classifier(monkeypatch, "Resume")
+
+    val_service.validate_uploaded_file("mark_docx_mismatch", str(file_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "mark_docx_mismatch")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["content_detected_type"] == "Resume"
+
+
 def test_noc_pdf_with_corrupt_bytes_returns_needs_review(isolated_db, tmp_path):
     pdf_path = tmp_path / "NOC.pdf"
     pdf_path.write_bytes(b"corrupt non-pdf bytes")
@@ -213,6 +315,79 @@ def test_noc_pdf_with_corrupt_bytes_returns_needs_review(isolated_db, tmp_path):
     assert details["content_validation"]["extraction_status"] == "unreadable"
 
 
+def test_missing_requirement_schema_does_not_block_match(
+    isolated_db, tmp_path, monkeypatch
+):
+    """Test 10: no schema at all -> Phase 1 + Phase 2 agreement still matches."""
+    pdf_path = _build_text_pdf(
+        tmp_path / "Academic_Transcript.pdf",
+        "Official Academic Transcript Semester CGPA Credits Courses Grades",
+    )
+    _insert_upload(isolated_db, "transcript_no_schema", "Academic_Transcript.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Academic Transcript")
+    monkeypatch.setattr(
+        val_service,
+        "get_schema_lookup_status",
+        lambda category: {
+            "found": False,
+            "eligible_for_evaluation": False,
+            "schema_status": None,
+            "canonical_category": None,
+            "schema_version": None,
+            "reason": f"No requirement schema is configured for '{category}'.",
+        },
+    )
+
+    val_service.validate_uploaded_file("transcript_no_schema", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(
+        isolated_db, "transcript_no_schema"
+    )
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "matched"
+    assert val_result.decision == "matched"
+    assert val_result.detected_type == "Academic Transcript"
+    assert details["requirement_evaluation"]["schema_lookup"]["found"] is False
+
+
+def test_requirement_evaluation_failure_does_not_block_match(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Resume.pdf",
+        "Anshuman Sharma Email a@b.com Work Experience Education Skills",
+    )
+    _insert_upload(isolated_db, "resume_eval_fail", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Resume")
+    monkeypatch.setattr(
+        val_service,
+        "get_schema_lookup_status",
+        lambda category: {
+            "found": True,
+            "eligible_for_evaluation": True,
+            "schema_status": "active",
+            "reason": "",
+        },
+    )
+    monkeypatch.setattr(
+        val_service,
+        "get_requirement_schema",
+        lambda category, active_only: object(),
+    )
+    monkeypatch.setattr(
+        val_service,
+        "evaluate_requirements",
+        lambda schema, document_text: (_ for _ in ()).throw(RuntimeError("eval boom")),
+    )
+
+    val_service.validate_uploaded_file("resume_eval_fail", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "resume_eval_fail")
+
+    assert db_file.status == "matched"
+    assert val_result.decision == "matched"
+    assert val_result.detected_type == "Resume"
+
+
 def test_resume_pdf_agreement_matches(isolated_db, tmp_path, monkeypatch):
     pdf_path = _build_text_pdf(
         tmp_path / "Resume.pdf",
@@ -225,18 +400,18 @@ def test_resume_pdf_agreement_matches(isolated_db, tmp_path, monkeypatch):
     db_file, val_result = _fetch_latest_result(isolated_db, "res_ok")
     details = json.loads(val_result.reasons)
 
-    # Resume schema is draft -> requirement evaluation returns needs_review
-    # but category is preserved per category preservation rule
-    assert db_file.status == "needs_review"
+    # Resume schema is draft -> diagnostics only; the decision must not depend
+    # on requirement schemas (Phase 2C is out of the validation workflow).
+    assert db_file.status == "matched"
     assert val_result.detected_type == "Resume"
-    assert val_result.decision == "needs_review"
+    assert val_result.decision == "matched"
     assert details["content_validation"]["content_similarity"] == 0.79
     assert "requirement_evaluation" in details
     assert details["requirement_evaluation"]["category"] == "Resume"
     assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "draft"
 
 
-def test_eligible_schema_missing_from_registry_returns_needs_review(
+def test_active_schema_missing_from_registry_does_not_block_match(
     isolated_db, tmp_path, monkeypatch
 ):
     pdf_path = _build_text_pdf(
@@ -267,8 +442,9 @@ def test_eligible_schema_missing_from_registry_returns_needs_review(
     )
     details = json.loads(val_result.reasons)
 
-    assert db_file.status == "needs_review"
-    assert val_result.decision == "needs_review"
+    # Missing schema must not affect a successful Phase 1 + Phase 2 result.
+    assert db_file.status == "matched"
+    assert val_result.decision == "matched"
     assert val_result.detected_type == "Resume"
     assert details["requirement_evaluation"]["category"] == "Resume"
     assert "Active schema not found" in details["requirement_evaluation"]["error"]
@@ -451,6 +627,106 @@ def test_scanned_and_encrypted_pdfs_return_needs_review(isolated_db, tmp_path):
     db_file2, val_result2 = _fetch_latest_result(isolated_db, "enc_pdf")
     assert db_file2.status == "needs_review"
     assert json.loads(val_result2.reasons)["content_validation"]["extraction_status"] == "encrypted"
+
+
+def test_semantic_filename_fallback_with_matching_content_matches(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Anshuman_Professional_Profile.pdf",
+        "Anshuman Sharma Email a@b.com Work Experience Education Skills",
+    )
+    _insert_upload(isolated_db, "res_semantic", "Anshuman_Professional_Profile.pdf", pdf_path)
+    monkeypatch.setattr(
+        val_service,
+        "match_filename_semantically",
+        lambda filename, requirement_names: {
+            "detected_type": "Resume",
+            "suggested_type": "Resume",
+            "best_similarity": 0.71,
+            "decision": "matched",
+            "matches": [{"category": "Resume", "similarity": 0.71}],
+            "reason": "Category identified through semantic filename matching.",
+        },
+    )
+    _mock_content_classifier(monkeypatch, "Resume", similarity=0.80)
+
+    val_service.validate_uploaded_file("res_semantic", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "res_semantic")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "matched"
+    assert val_result.decision == "matched"
+    assert val_result.detected_type == "Resume"
+    assert details["validation_method"] == "filename_semantic"
+    assert details["content_validation"]["content_detected_type"] == "Resume"
+
+
+def test_semantic_filename_fallback_with_mismatching_content_needs_review(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Anshuman_Professional_Profile.pdf",
+        "To Whom It May Concern No Objection Certificate Head of Department",
+    )
+    _insert_upload(isolated_db, "res_semantic_bad", "Anshuman_Professional_Profile.pdf", pdf_path)
+    monkeypatch.setattr(
+        val_service,
+        "match_filename_semantically",
+        lambda filename, requirement_names: {
+            "detected_type": "Resume",
+            "suggested_type": "Resume",
+            "best_similarity": 0.71,
+            "decision": "matched",
+            "matches": [{"category": "Resume", "similarity": 0.71}],
+            "reason": "Category identified through semantic filename matching.",
+        },
+    )
+    _mock_content_classifier(monkeypatch, "NOC", similarity=0.84)
+
+    val_service.validate_uploaded_file("res_semantic_bad", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(isolated_db, "res_semantic_bad")
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert val_result.decision == "needs_review"
+    assert val_result.detected_type is None
+    assert details["content_validation"]["content_detected_type"] == "NOC"
+
+
+def test_disabled_requirement_schema_does_not_block_match(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = _build_text_pdf(
+        tmp_path / "Resume.pdf",
+        "Anshuman Sharma Email a@b.com Work Experience Education Skills",
+    )
+    _insert_upload(isolated_db, "resume_schema_disabled", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Resume")
+    monkeypatch.setattr(
+        val_service,
+        "get_schema_lookup_status",
+        lambda category: {
+            "found": True,
+            "eligible_for_evaluation": False,
+            "schema_status": "disabled",
+            "reason": (
+                f"Requirement schema for '{category}' is disabled "
+                "and not eligible for automated evaluation."
+            ),
+        },
+    )
+
+    val_service.validate_uploaded_file("resume_schema_disabled", str(pdf_path))
+    db_file, val_result = _fetch_latest_result(
+        isolated_db, "resume_schema_disabled"
+    )
+    details = json.loads(val_result.reasons)
+
+    assert db_file.status == "matched"
+    assert val_result.decision == "matched"
+    assert val_result.detected_type == "Resume"
+    assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "disabled"
 
 
 def test_processing_failed_does_not_create_val_result(

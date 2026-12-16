@@ -607,7 +607,7 @@ else:
                     requirement_eval = details.get("requirement_evaluation")
                     if isinstance(requirement_eval, dict):
                         st.markdown("---")
-                        st.write("**Requirement Evaluation (Phase 2C)**")
+                        st.write("**Requirement Schema Diagnostics (informational — does not affect the validation decision)**")
                         if requirement_eval.get("error"):
                             st.write("**Status:**", requirement_eval["error"])
                         elif requirement_eval.get("schema_lookup"):

@@ -191,3 +191,27 @@ def test_empty_content_returns_needs_review():
 
     assert result["content_detected_type"] is None
     assert result["decision_hint"] == "needs_review"
+
+
+def test_negated_designation_does_not_count_as_role_context():
+    text = (
+        "EXPERIENCE CERTIFICATE. No employer, tenure, designation "
+        "or issuing authority details are provided."
+    )
+    cues = content_match.score_content_cues(
+        text,
+        ["Experience / Internship Certificate"],
+    )["Experience / Internship Certificate"]
+
+    assert cues["matched_cues"] == ["experience_title"]
+    assert cues["cues_satisfied"] is False
+
+
+def test_positive_designation_field_counts_as_role_context():
+    text = "EXPERIENCE CERTIFICATE. Designation: Junior Engineer."
+    cues = content_match.score_content_cues(
+        text,
+        ["Experience / Internship Certificate"],
+    )["Experience / Internship Certificate"]
+
+    assert "role_context" in cues["matched_cues"]

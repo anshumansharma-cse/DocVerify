@@ -1,5 +1,5 @@
 
-from services.filename_match import match_filename
+from services.filename_match import find_filename_categories, match_filename
 
 
 # Simulated checklist categories from the Requirements table.
@@ -108,6 +108,13 @@ def test_unknown_filename():
         "random_document.pdf",
         REQUIREMENTS
     ) == (None, None)
+
+
+def test_filename_matching_multiple_categories_is_ambiguous():
+    filename = "16_mismatch_noc_filename_resume_content.docx"
+
+    assert find_filename_categories(filename, REQUIREMENTS) == {"NOC", "Resume"}
+    assert match_filename(filename, REQUIREMENTS) == (None, None)
 
 
 def test_noc_not_in_requirements():

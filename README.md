@@ -6,7 +6,7 @@ DocVerify is a Python application that accepts document uploads, identifies docu
 
 The application uses a Streamlit frontend, a FastAPI backend, and SQLite for persistence. Its validation pipeline combines deterministic filename rules, semantic filename matching, content-based classification, and a schema-driven requirement evaluation engine.
 
-> **Current status:** The requirement-evaluation engine is implemented, but the schemas currently present in the registry are illustrative drafts. Draft or missing schemas are not eligible for automated requirement evaluation, so documents that otherwise pass earlier stages are routed to `needs_review`.
+> **Current status:** The requirement-evaluation engine is implemented, but the schemas currently present in the registry are illustrative drafts. Requirement evaluation and schema status are recorded as diagnostics only and do not change the final classification decision. Do not use these drafts as production policy.
 
 ---
 
@@ -21,7 +21,7 @@ The application uses a Streamlit frontend, a FastAPI backend, and SQLite for per
 - Extract text from supported PDF and DOCX documents.
 - Classify document content using category cues and semantic similarity.
 - Reconcile filename and content classifications conservatively.
-- Evaluate document fields against declarative, versioned requirement schemas.
+- Evaluate document fields against active, declarative requirement schemas for diagnostics.
 - Support mandatory fields, optional fields, alternative groups, conditional rules, and multiple evidence types.
 - Store structured validation outcomes and bounded, redacted evidence snippets.
 - Run validation as a FastAPI background task.
@@ -38,7 +38,7 @@ Each non-empty uploaded file follows the same validation process, including NOC 
 5. **Document reading:** Extract text from supported PDF and DOCX files.
 6. **Content identification:** Classify the extracted text using category cues and semantic matching.
 7. **Reconciliation:** Compare filename and content results. Conflicting or inconclusive signals are routed to manual review rather than forcing a category.
-8. **Requirement evaluation:** If a category is established, check whether an active requirement schema exists. If eligible, evaluate its configured requirements.
+8. **Requirement diagnostics:** If a category is established, record whether an active requirement schema exists. If eligible, evaluate its configured requirements; these diagnostics do not change the classification decision.
 9. **Persistence:** Save the decision, explanation, and structured validation details.
 
 ### Workflow overview
@@ -101,8 +101,8 @@ Streamlit dashboard
 
 | Outcome | Meaning |
 |---|---|
-| `matched` | The category and content have been reconciled successfully, the extension is allowed, and applicable active requirements pass. |
-| `needs_review` | Classification is inconclusive or conflicting, content cannot be read, or the requirement schema is missing, draft, disabled, or does not pass evaluation. |
+| `matched` | Filename and content identify the same category, and the extension is allowed. Requirement-schema diagnostics do not affect this outcome. |
+| `needs_review` | Classification is inconclusive or conflicting, content cannot be read, or another validation rule requires manual review. |
 | `invalid` | The file is missing or empty, or its extension is not allowed for the identified category. |
 | `processing_failed` | An unexpected validation error prevented normal processing. |
 
@@ -215,25 +215,21 @@ cd DocVerify
 Install the project and development dependencies with uv:
 
 ```bash
-uv sync --all-groups
+uv sync --locked --all-groups
 ```
 
 This project requires Python 3.12 or newer.
 
-### 3. Initialise the database
+### 3. Database provisioning
 
-Run the database initialisation script:
-
-```bash
-uv run python database.py
-```
-
-Ensure the SQLite database contains the required document categories and their allowed extensions before uploading documents.
+Database provisioning is not automated. `database.py` only configures SQLModel to use `test.db` beside the project files; it does not create tables, run migrations, or seed the `Requirements` table. There is no supported initialization command in this repository. A correctly initialized database with the required `Requirements` rows must be provisioned before startup. Do not use the production database for local testing.
 
 ### 4. Start the FastAPI backend
 
+From the project root, in the first terminal:
+
 ```bash
-uv run uvicorn main:app --reload
+uv run uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 The API runs locally at:
@@ -243,13 +239,15 @@ The API runs locally at:
 
 ### 5. Start the Streamlit frontend
 
-In a separate terminal:
+From the project root, in a separate terminal:
 
 ```bash
-uv run streamlit run frontend.py
+uv run streamlit run frontend.py --server.address 127.0.0.1 --server.port 8501
 ```
 
 Open the local URL printed by Streamlit in your browser.
+
+The frontend is configured to call FastAPI at `http://127.0.0.1:8000` and reads the same project-local `test.db`. The backend upload directory is relative to the current working directory, so start both commands from the project root. No environment-variable overrides for the database path, API URL, or upload directory are currently supported.
 
 ## Running tests
 

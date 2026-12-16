@@ -95,7 +95,7 @@ CONTENT_CATEGORIES: dict[str, dict] = {
         "cue_patterns": [
             ("experience_title", r"\b(experience\s+certificate|internship\s+(?:completion\s+)?certificate|relieving\s+letter|service\s+certificate)\b"),
             ("tenure_phrase", r"\b(worked\s+(?:with|as)|served\s+as|completed\s+(?:his|her|their)?\s*internship|from\s+\d|duration)\b"),
-            ("role_context", r"\b(designation|intern|software\s+engineer|employee|conduct\s+and\s+performance)\b"),
+            ("role_context", r"\b(designation\s*[:=-]\s*\w+|intern|software\s+engineer|employee|conduct\s+and\s+performance)\b"),
         ],
         "min_cues": 2,
     },

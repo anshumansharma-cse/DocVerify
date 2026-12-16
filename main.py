@@ -36,16 +36,39 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # Fetch globally allowed extensions from DB checklist
-def get_allowed_extensions(session: Session) -> set:
+def get_allowed_extensions(session: Session) -> set[str]:
+    """Fetch and normalize globally allowed extensions from the DB checklist."""
     requirements = session.exec(
         select(Requirement)
     ).all()
 
-    return {
-        extension.lower()
-        for requirement in requirements
-        for extension in json.loads(requirement.allowed_extensions)
-    }
+    allowed_extensions = set()
+
+    for requirement in requirements:
+        try:
+            extensions = json.loads(requirement.allowed_extensions or "[]")
+        except (json.JSONDecodeError, TypeError):
+            logging.exception(
+                "Invalid allowed_extensions for requirement %s",
+                requirement.name,
+            )
+            continue
+
+        if not isinstance(extensions, list):
+            logging.warning(
+                "allowed_extensions for requirement %s must be a list",
+                requirement.name,
+            )
+            continue
+
+        for item in extensions:
+            extension = str(item).casefold().strip()
+            if extension:
+                allowed_extensions.add(
+                    extension if extension.startswith(".") else f".{extension}"
+                )
+
+    return allowed_extensions
 
 
 # Root endpoint

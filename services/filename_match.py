@@ -80,6 +80,47 @@ def normalize_filename(filename: str) -> str:
     return stem.lower().strip()
 
 
+def _find_alias_matches(
+    filename: str,
+    requirement_names: list[str],
+) -> list[tuple[str, str, int]]:
+    normalized = normalize_filename(filename)
+    padded_name = f" {normalized} "
+
+    configured = {
+        name.casefold(): name
+        for name in requirement_names
+    }
+
+    matches = []
+
+    for category, aliases in FILENAME_ALIASES.items():
+        if category.casefold() not in configured:
+            continue
+
+        for alias in aliases:
+            normalized_alias = normalize_filename(alias)
+            phrase = f" {normalized_alias} "
+
+            if phrase in padded_name:
+                matches.append(
+                    (configured[category.casefold()], alias, len(normalized_alias))
+                )
+
+    return matches
+
+
+def find_filename_categories(
+    filename: str,
+    requirement_names: list[str],
+) -> set[str]:
+    """Return all configured categories whose aliases occur in the filename."""
+    return {
+        category
+        for category, _, _ in _find_alias_matches(filename, requirement_names)
+    }
+
+
 def match_filename(
     filename: str,
     requirement_names: list[str],
@@ -94,32 +135,17 @@ def match_filename(
         (None, None) if no unambiguous category is found.
     """
 
-    normalized = normalize_filename(filename)
-    padded_name = f" {normalized} "
-
-    configured = {
-        name.casefold(): name
-        for name in requirement_names
-    }
-
-    matches = []
-
-    for category, aliases in FILENAME_ALIASES.items():
-
-        # Only match categories present in the database checklist.
-        if category.casefold() not in configured:
-            continue
-
-        for alias in aliases:
-            normalized_alias = normalize_filename(alias)
-            phrase = f" {normalized_alias} "
-
-            if phrase in padded_name:
-                matches.append(
-                    (category, alias, len(normalized_alias))
-                )
+    matches = _find_alias_matches(filename, requirement_names)
 
     if not matches:
+        return None, None
+
+    categories = {
+        category
+        for category, _, _ in matches
+    }
+
+    if len(categories) != 1:
         return None, None
 
     # Prefer the longest matching phrase.
@@ -136,15 +162,6 @@ def match_filename(
         if item[2] == longest_length
     ]
 
-    categories = {
-        item[0]
-        for item in best_matches
-    }
-
-    # Avoid guessing when equally specific matches conflict.
-    if len(categories) != 1:
-        return None, None
-
     category, alias, _ = best_matches[0]
 
-    return configured[category.casefold()], alias
+    return category, alias
