@@ -1,24 +1,36 @@
+# main
 
-# File Validation Automation
-
-import logging
 import json
-import shutil
+import logging
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
 import shortuuid
 import uvicorn
 
-from pathlib import Path
-
 from fastapi import (
     FastAPI, UploadFile, File, HTTPException,
-    Depends, BackgroundTasks
+    Depends, BackgroundTasks,
 )
 
 from sqlmodel import Session, select
 
-from database import get_session
-from models import UploadedFile, Requirement
+from database import BASE_DIR, fail_interrupted_uploads, get_session, init_db
+from models import UploadedFile, Requirement, ValResult
 from services.val_service import validate_uploaded_file
+
+
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+UPLOAD_DIR = BASE_DIR / "storage" / "uploads"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    fail_interrupted_uploads()
+    yield
 
 
 app = FastAPI(
@@ -27,12 +39,79 @@ app = FastAPI(
     version="0.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 
-# Upload directory
-UPLOAD_DIR = Path("storage/uploads")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+def _safe_original_filename(filename: str | None) -> str:
+    """Keep only a bounded basename for metadata and category matching."""
+    if not filename or "\x00" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    safe_name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if safe_name in {"", ".", ".."} or len(safe_name) > 255:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return safe_name
+
+
+def _has_expected_file_signature(path: Path, extension: str) -> bool:
+    """Check uploaded bytes against the extension without trusting MIME headers."""
+    try:
+        with path.open("rb") as uploaded:
+            header = uploaded.read(4096)
+
+        if extension == ".pdf":
+            return b"%PDF-" in header
+        if extension == ".docx":
+            with zipfile.ZipFile(path) as archive:
+                return (
+                    "[Content_Types].xml" in archive.namelist()
+                    and "word/document.xml" in archive.namelist()
+                )
+        if extension == ".doc":
+            return header.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
+        if extension in {".jpg", ".jpeg"}:
+            return header.startswith(b"\xff\xd8\xff")
+        if extension == ".png":
+            return header.startswith(b"\x89PNG\r\n\x1a\n")
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return False
+
+
+def _remove_unpersisted_file(file_path: Path | None) -> None:
+    if file_path is None:
+        return
+    try:
+        file_path.unlink(missing_ok=True)
+    except OSError:
+        logging.exception("Could not remove unpersisted upload %s", file_path)
+
+
+def _mark_upload_failed(session: Session, file_id: str) -> None:
+    """Keep a committed upload and record if validation could not be scheduled."""
+    try:
+        db_file = session.get(UploadedFile, file_id)
+        if db_file is None:
+            return
+        db_file.status = "processing_failed"
+        session.add(db_file)
+        session.add(
+            ValResult(
+                file_id=file_id,
+                decision="processing_failed",
+                reasons=json.dumps({
+                    "reason": "Validation could not be scheduled.",
+                }),
+            )
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        logging.exception(
+            "Could not persist upload scheduling failure for %s",
+            file_id,
+        )
 
 
 # Fetch globally allowed extensions from DB checklist
@@ -85,76 +164,93 @@ def root():
 def upload(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_session),
 ):
-
-    # Extract file extension
-    extension = Path(file.filename).suffix.lower()
-
-    # Validate against DB checklist
-    allowed_extensions = get_allowed_extensions(session)
-
-    if extension not in allowed_extensions:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file format"
-        )
-
-    # Generate unique file ID
-    file_id = shortuuid.ShortUUID().random(length=12)
-
-    # Save uploaded file
-    stored_filename = file_id + extension
-    file_path = UPLOAD_DIR / stored_filename
-
+    file_path: Path | None = None
+    persisted_file_id: str | None = None
+    record_committed = False
     try:
-        # 1. Local storage
-        with file_path.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        original_filename = _safe_original_filename(file.filename)
+        extension = Path(original_filename).suffix.casefold()
+        if extension not in get_allowed_extensions(session):
+            raise HTTPException(status_code=400, detail="Unsupported file format")
 
-        # 2. Create database record
+        if extension not in {
+            ".pdf", ".docx", ".doc", ".jpg", ".jpeg", ".png",
+        }:
+            raise HTTPException(status_code=400, detail="Unsupported file format")
+
+        upload_root = UPLOAD_DIR.resolve()
+        upload_root.mkdir(parents=True, exist_ok=True)
+        file_id = shortuuid.ShortUUID().random(length=12)
+        persisted_file_id = file_id
+        stored_filename = f"{file_id}{extension}"
+        file_path = (upload_root / stored_filename).resolve()
+        if file_path.parent != upload_root:
+            raise HTTPException(status_code=400, detail="Invalid upload path")
+
+        with file_path.open("xb") as destination:
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
+                destination.write(chunk)
+
+        if not _has_expected_file_signature(file_path, extension):
+            raise HTTPException(
+                status_code=400,
+                detail="File content does not match the selected format",
+            )
+
         db_file = UploadedFile(
             id=file_id,
-            original_filename=file.filename,
+            original_filename=original_filename,
             stored_filename=stored_filename,
             extension=extension,
             storage_path=str(file_path),
-            status="uploaded"
+            status="uploaded",
         )
 
-        # 3. Commit to SQLite
         session.add(db_file)
         session.commit()
+        record_committed = True
         session.refresh(db_file)
-
-        # 4. Trigger automated validation
         background_tasks.add_task(
             validate_uploaded_file,
             file_id,
-            str(file_path)
+            str(file_path),
         )
 
         return {
             "message": "File uploaded successfully",
             "file_id": file_id,
-            "original_filename": file.filename,
+            "original_filename": original_filename,
             "stored_filename": stored_filename,
             "extension": extension,
-            "status": "uploaded"
+            "status": "uploaded",
         }
 
-    except Exception as e:
+    except HTTPException:
         session.rollback()
+        if record_committed and persisted_file_id is not None:
+            _mark_upload_failed(session, persisted_file_id)
+        else:
+            _remove_unpersisted_file(file_path)
+        raise
 
-        # Remove stored file if upload fails
-        file_path.unlink(missing_ok=True)
-
+    except Exception:
+        session.rollback()
+        if record_committed and persisted_file_id is not None:
+            _mark_upload_failed(session, persisted_file_id)
+            logging.exception(
+                "Upload persisted but validation could not be scheduled for %s",
+                persisted_file_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="File was stored but validation could not be scheduled",
+            ) from None
+        else:
+            _remove_unpersisted_file(file_path)
         logging.exception("Upload failed")
-
-        raise HTTPException(
-            status_code=500,
-            detail="File not uploaded"
-        )
+        raise HTTPException(status_code=500, detail="File not uploaded") from None
 
     finally:
         file.file.close()

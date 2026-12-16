@@ -26,6 +26,8 @@ The application uses a Streamlit frontend, a FastAPI backend, and SQLite for per
 - Store structured validation outcomes and bounded, redacted evidence snippets.
 - Run validation as a FastAPI background task.
 - Display upload and validation information in the Streamlit dashboard.
+- Initialise and seed a fresh SQLite database automatically when the API starts.
+- Check known document signatures before storing uploads.
 
 ## Validation pipeline
 
@@ -104,7 +106,7 @@ Streamlit dashboard
 | `matched` | Filename and content identify the same category, and the extension is allowed. Requirement-schema diagnostics do not affect this outcome. |
 | `needs_review` | Classification is inconclusive or conflicting, content cannot be read, or another validation rule requires manual review. |
 | `invalid` | The file is missing or empty, or its extension is not allowed for the identified category. |
-| `processing_failed` | An unexpected validation error prevented normal processing. |
+| `processing_failed` | An unexpected validation error or a previous-process interruption prevented normal processing. |
 
 A semantic similarity score is a matching signal, not a calibrated probability.
 
@@ -222,7 +224,7 @@ This project requires Python 3.12 or newer.
 
 ### 3. Database provisioning
 
-Database provisioning is not automated. `database.py` only configures SQLModel to use `test.db` beside the project files; it does not create tables, run migrations, or seed the `Requirements` table. There is no supported initialization command in this repository. A correctly initialized database with the required `Requirements` rows must be provisioned before startup. Do not use the production database for local testing.
+The first FastAPI startup creates `test.db`, creates missing SQLModel tables, and seeds any missing default document categories and extension allowlists. Existing categories and their configured allowlists are preserved. No manual database provisioning is required.
 
 ### 4. Start the FastAPI backend
 
@@ -247,7 +249,7 @@ uv run streamlit run frontend.py --server.address 127.0.0.1 --server.port 8501
 
 Open the local URL printed by Streamlit in your browser.
 
-The frontend is configured to call FastAPI at `http://127.0.0.1:8000` and reads the same project-local `test.db`. The backend upload directory is relative to the current working directory, so start both commands from the project root. No environment-variable overrides for the database path, API URL, or upload directory are currently supported.
+The frontend is configured to call FastAPI at `http://127.0.0.1:8000` and reads the same project-local `test.db`. Database and upload paths are rooted at the project directory. No environment-variable overrides for the database path, API URL, or upload directory are currently supported.
 
 ## Running tests
 
@@ -270,7 +272,8 @@ The test suite covers filename matching, content extraction and classification, 
 - Requirement schemas are currently illustrative drafts and are not production policy.
 - Only text-based PDF and DOCX extraction is implemented. Scanned PDFs and image files require OCR or another suitable extraction path.
 - FastAPI `BackgroundTasks` is suitable for the current MVP, but a durable job queue may be needed for larger workloads.
-- Upload size limits, file-signature verification, authentication, authorization, and production resource controls should be added before public deployment.
+- On backend startup, uploads left in `uploaded` or `processing` by a previous process are persisted as `processing_failed`; they are not silently shown as successful.
+- Authentication, authorization, upload-size controls, and production resource controls should be reviewed before public deployment. The local upload endpoint checks signatures for the configured PDF, DOC/DOCX, JPEG, and PNG formats.
 - Validation rules and requirement schemas need review against representative documents and approved business policies.
 - The application currently uses local file storage and SQLite; deployment may require managed storage and a production database.
 

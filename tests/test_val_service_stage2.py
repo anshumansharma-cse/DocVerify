@@ -729,7 +729,7 @@ def test_disabled_requirement_schema_does_not_block_match(
     assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "disabled"
 
 
-def test_processing_failed_does_not_create_val_result(
+def test_processing_failed_persists_failure_result(
     isolated_db, tmp_path, monkeypatch
 ):
     pdf_path = _build_text_pdf(tmp_path / "Resume.pdf", "Resume content")
@@ -745,4 +745,7 @@ def test_processing_failed_does_not_create_val_result(
     db_file, val_result = _fetch_latest_result(isolated_db, "fail_case")
 
     assert db_file.status == "processing_failed"
-    assert val_result is None
+    assert val_result.decision == "processing_failed"
+    assert json.loads(val_result.reasons)["reason"] == (
+        "Validation could not be completed due to an internal processing error."
+    )

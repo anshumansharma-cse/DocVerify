@@ -1,5 +1,7 @@
+# frontend
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -148,7 +150,11 @@ def get_dashboard_counts():
         FROM (
             SELECT
                 u.id,
-                COALESCE(v.decision, u.status) AS current_status
+                CASE
+                    WHEN u.status = 'uploaded' AND v.decision IS NOT NULL
+                        THEN v.decision
+                    ELSE COALESCE(u.status, v.decision)
+                END AS current_status
 
             FROM UploadedFile u
 
@@ -242,7 +248,11 @@ def get_status_display(item):
     decision = item["decision"]
     status = item["status"]
 
-    current = decision or status or "uploaded"
+    current = (
+        decision
+        if status in (None, "uploaded") and decision
+        else status or decision or "uploaded"
+    )
 
     status_map = {
         "matched": ("🟢", "VALID", "success"),
@@ -268,8 +278,9 @@ try:
     history = get_upload_history()
     allowed_extensions = get_allowed_extensions()
 
-except (sqlite3.Error, FileNotFoundError) as error:
-    st.error(f"Could not load dashboard data: {error}")
+except (sqlite3.Error, FileNotFoundError):
+    logging.exception("Could not load dashboard data")
+    st.error("Could not load dashboard data. Check that the API initialized the database.")
     st.stop()
 
 

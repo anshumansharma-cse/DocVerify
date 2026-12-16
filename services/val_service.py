@@ -1,4 +1,4 @@
-
+# val_service.py
 import json
 import logging
 from pathlib import Path
@@ -580,6 +580,20 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 if db_file:
                     db_file.status = "processing_failed"
                     session.add(db_file)
+                    session.add(
+                        ValResult(
+                            file_id=file_id,
+                            detected_type=None,
+                            confidence=None,
+                            decision="processing_failed",
+                            reasons=json.dumps({
+                                "reason": (
+                                    "Validation could not be completed due "
+                                    "to an internal processing error."
+                                ),
+                            }),
+                        )
+                    )
                     session.commit()
 
             except Exception:
