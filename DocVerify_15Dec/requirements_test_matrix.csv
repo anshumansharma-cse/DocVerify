@@ -1,8 +1,0 @@
-category,allowed_extensions_from_db,included_text_test_extensions,note
-Resume,".pdf, .docx, .doc, .jpg, .jpeg, .png",".pdf, .docx",Image formats are allowed by DB but current text extraction does not OCR images.
-NOC,".pdf, .docx",".pdf, .docx",Image formats are allowed by DB but current text extraction does not OCR images.
-Academic Transcript,".pdf, .docx",".pdf, .docx",Image formats are allowed by DB but current text extraction does not OCR images.
-Marksheet,".pdf, .jpg, .jpeg, .png",.pdf,Image formats are allowed by DB but current text extraction does not OCR images.
-Degree / Provisional Certificate,".pdf, .jpg, .jpeg, .png",.pdf,Image formats are allowed by DB but current text extraction does not OCR images.
-Identity Proof,".pdf, .jpg, .jpeg",.pdf,Image formats are allowed by DB but current text extraction does not OCR images.
-Experience / Internship Certificate,".pdf, .docx, .jpg, .jpeg",".pdf, .docx",Image formats are allowed by DB but current text extraction does not OCR images.

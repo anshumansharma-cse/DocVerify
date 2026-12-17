@@ -45,6 +45,8 @@ Extension allowlists remain category-specific in SQLite. An image is only accept
 
 ## Extraction and OCR
 
+Sparse image OCR results are retried once at native resolution with sharpening and Tesseract's single-block layout mode.
+
 The validation service consumes one structured `ExtractionResult` shape regardless of source format. Results include format, method, status, text, page count, page-level diagnostics, OCR execution, confidence when available, warnings, and a user-safe error. PDF pages that already have meaningful text are not OCRed. Mixed PDFs retain text-extracted pages and OCR only image-based pages that need it.
 
 OCR uses **Tesseract** through the small `pytesseract` adapter. PDF pages are rasterized locally with `pypdfium2` (no Poppler binary is needed); images are decoded/preprocessed with Pillow. Preprocessing is limited to grayscale, contrast normalization, and modest upscaling for small images.

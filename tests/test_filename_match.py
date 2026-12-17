@@ -92,6 +92,17 @@ def test_degree_certificate():
     ) == ("Degree / Provisional Certificate", "degree certificate")
 
 
+def test_id_suffix_matches_identity_proof():
+    assert match_filename(
+        "Anshuman_Sharma_SRM_id.jpeg",
+        REQUIREMENTS,
+    ) == ("Identity Proof", "id")
+    assert match_filename(
+        "bijendra_id.jpg",
+        REQUIREMENTS,
+    ) == ("Identity Proof", "id")
+
+
 # --------------------------------------------------
 # NEGATIVE TESTS
 # --------------------------------------------------

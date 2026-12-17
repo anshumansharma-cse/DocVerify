@@ -15,6 +15,7 @@ from services.ocr import (
     UnreadableImageError,
     ocr_image,
     ocr_image_file,
+    retry_sparse_ocr,
 )
 from services.text_extractor import (
     EncryptedDocumentError,
@@ -144,6 +145,7 @@ def _extract_pdf(path: Path) -> ExtractionResult:
             try:
                 image = _render_pdf_page(path, index)
                 result: OCRResult = ocr_image(image)
+                result = retry_sparse_ocr(image, result)
                 page_text = result.text.strip()
                 page_confidence = result.confidence
                 confidence_values.extend(result.word_confidences)

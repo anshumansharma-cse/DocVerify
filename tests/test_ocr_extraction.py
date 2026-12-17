@@ -1,3 +1,4 @@
+# ocr testing
 import shutil
 from pathlib import Path
 
@@ -6,6 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
 
 from services import document_extraction
+from services import ocr as ocr_module
 from services.document_reader import read_document
 from services.ocr import OCRResult
 
@@ -181,6 +183,10 @@ def test_empty_image_does_not_invent_confidence(tmp_path, monkeypatch):
         "services.ocr.ocr_image",
         lambda image: OCRResult("", None, ()),
     )
+    monkeypatch.setattr(
+        "services.ocr._run_ocr",
+        lambda image, **kwargs: OCRResult("", None, ()),
+    )
 
     result = read_document(str(image_path))
 
@@ -256,6 +262,63 @@ def test_unexpected_extraction_exception_is_safe_and_explicit(tmp_path, monkeypa
     assert result["status"] == "extraction_failed"
     assert result["success"] is False
     assert "internal detail" not in result["error"]
+
+
+def test_sparse_image_ocr_retries_with_native_resolution(
+    tmp_path, monkeypatch
+):
+    image_path = Image.new("RGB", (400, 600), "white")
+    path = tmp_path / "sparse-id.png"
+    image_path.save(path)
+    first_pass = OCRResult("Campus 201204", 58.0, (58.0,))
+    alternate_pass = OCRResult(
+        "SRM Faculty Engineering Programme Register No Student",
+        55.0,
+        (55.0,),
+    )
+    monkeypatch.setattr(ocr_module, "ocr_image", lambda image: first_pass)
+    calls = []
+
+    def alternate_ocr(image, *, config=None, timeout=None):
+        calls.append((image.size, config, timeout))
+        return alternate_pass
+
+    monkeypatch.setattr(ocr_module, "_run_ocr", alternate_ocr)
+
+    result = ocr_module.ocr_image_file(path)
+
+    assert result == alternate_pass
+    assert calls[0][0] == (400, 600)
+    assert calls[0][1] == "--psm 6"
+
+
+def test_scanned_pdf_retries_after_zero_character_ocr(
+    tmp_path, monkeypatch
+):
+    pdf_path = _scanned_pdf(tmp_path / "NOC.pdf")
+    monkeypatch.setattr(
+        document_extraction,
+        "ocr_image",
+        lambda image: OCRResult("", None, ()),
+    )
+    alternate_pass = OCRResult(
+        "No Objection Certificate Department",
+        82.0,
+        (82.0,),
+    )
+
+    def alternate_ocr(image, *, config=None, timeout=None):
+        assert config == "--psm 6"
+        return alternate_pass
+
+    monkeypatch.setattr(ocr_module, "_run_ocr", alternate_ocr)
+
+    result = read_document(str(pdf_path))
+
+    assert result["status"] == "ok"
+    assert result["ocr_used"] is True
+    assert result["text"] == alternate_pass.text
+    assert result["ocr_confidence"] == 82.0
 
 
 @pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract binary not installed")

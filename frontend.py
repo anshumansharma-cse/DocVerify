@@ -144,13 +144,7 @@ def get_dashboard_counts():
                 THEN 1 END) AS invalid,
 
             COUNT(CASE WHEN current_status = 'processing_failed'
-                THEN 1 END) AS failed,
-
-            COUNT(CASE WHEN current_status = 'processing'
-                THEN 1 END) AS processing,
-
-            COUNT(CASE WHEN current_status = 'uploaded'
-                THEN 1 END) AS uploaded
+                THEN 1 END) AS failed
 
         FROM (
             SELECT
@@ -317,7 +311,7 @@ st.divider()
 
 st.subheader("Dashboard Overview")
 
-col1, col2, col3, col4, col5, col6 = st.columns(6)
+col1, col2, col3, col4 = st.columns(4)
 
 col1.metric(
     "✓ Valid",
@@ -337,16 +331,6 @@ col3.metric(
 col4.metric(
     "⚠ Failed",
     counts["failed"],
-)
-
-col5.metric(
-    "↻ Processing",
-    counts["processing"],
-)
-
-col6.metric(
-    "⏳ Uploaded",
-    counts["uploaded"],
 )
 
 st.divider()

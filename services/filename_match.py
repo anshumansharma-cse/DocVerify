@@ -36,6 +36,7 @@ FILENAME_ALIASES = {
     "Identity Proof": [
         "identity proof",
         "id proof",
+        "id",
         "identity",
         "aadhaar",
         "aadhar",
