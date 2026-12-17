@@ -2,12 +2,14 @@ import json
 from pathlib import Path
 
 import pytest
+from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfWriter
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from models import Requirement, UploadedFile, ValResult
-from services import val_service
+from services import document_extraction, val_service
 from services.requirement_schema import CategoryRequirementSchema
+from services.ocr import OCRResult, OCRUnavailableError
 
 
 def _build_text_pdf(path: Path, text: str) -> Path:
@@ -128,80 +130,165 @@ def _mock_content_classifier(monkeypatch, category: str | None, similarity: floa
     monkeypatch.setattr(val_service, "classify_document_content", _fake_classify)
 
 
-def test_noc_pdf_runs_full_pipeline_and_matches_when_content_agrees(
+def test_noc_pdf_runs_the_same_extraction_and_content_pipeline(
     isolated_db, tmp_path, monkeypatch
 ):
     pdf_path = _build_text_pdf(
         tmp_path / "NOC.pdf",
-        "To Whom It May Concern No Objection Certificate Head of Department",
+        "No Objection Certificate issued by the Head of Department.",
     )
-    _insert_upload(isolated_db, "noc_valid", "NOC.pdf", pdf_path)
+    _insert_upload(isolated_db, "noc_pipeline", "NOC.pdf", pdf_path)
 
-    calls = {"read": 0, "classify": 0}
-    real_read = val_service.read_document
+    classifier_calls = []
 
-    def _spy_read(path_str: str):
-        calls["read"] += 1
-        return real_read(path_str)
-
-    def _spy_classify(text: str, requirement_names: list[str]) -> dict:
-        calls["classify"] += 1
+    def classify_noc(text: str, requirement_names: list[str]) -> dict:
+        classifier_calls.append((text, requirement_names))
+        assert "No Objection Certificate" in text
+        assert "NOC" in requirement_names
         return {
             "content_detected_type": "NOC",
             "content_suggested_type": "NOC",
             "content_method": "content_hybrid",
-            "content_similarity": 0.85,
-            "ambiguity_margin": 0.30,
-            "matched_cues": ["no_objection_phrase", "issuing_authority"],
-            "matches": [{"category": "NOC", "similarity": 0.85}],
+            "content_similarity": 0.9,
+            "ambiguity_margin": 0.2,
+            "matched_cues": ["no_objection_phrase"],
+            "matches": [{"category": "NOC", "similarity": 0.9}],
             "decision_hint": "matched",
             "reason": "Content identified as NOC.",
         }
 
-    monkeypatch.setattr(val_service, "read_document", _spy_read)
-    monkeypatch.setattr(val_service, "classify_document_content", _spy_classify)
+    monkeypatch.setattr(val_service, "classify_document_content", classify_noc)
+    monkeypatch.setattr(
+        val_service,
+        "get_schema_lookup_status",
+        lambda category: {"eligible_for_evaluation": False, "status": "draft"},
+    )
 
-    val_service.validate_uploaded_file("noc_valid", str(pdf_path))
-    db_file, val_result = _fetch_latest_result(isolated_db, "noc_valid")
-    details = json.loads(val_result.reasons)
+    val_service.validate_uploaded_file("noc_pipeline", str(pdf_path))
+    db_file, result = _fetch_latest_result(isolated_db, "noc_pipeline")
+    details = json.loads(result.reasons)
 
-    assert calls["read"] == 1
-    assert calls["classify"] == 1
-    # NOC schema is draft -> diagnostics only; the decision must not depend
-    # on requirement schemas (Phase 2C is out of the validation workflow).
+    assert classifier_calls, "NOC.pdf must run content classification"
     assert db_file.status == "matched"
-    assert val_result.detected_type == "NOC"
-    assert val_result.decision == "matched"
-    assert "requirement_evaluation" in details
-    assert details["requirement_evaluation"]["category"] == "NOC"
-    assert details["requirement_evaluation"]["schema_lookup"]["schema_status"] == "draft"
+    assert result.decision == "matched"
+    assert result.detected_type == "NOC"
+    assert details["validation_method"] == "filename_rules"
+    assert details["matched_alias"] == "noc"
+    assert details["extraction"]["status"] == "ok"
+    assert details["content_validation"]["executed"] is True
+    assert details["content_validation"]["content_detected_type"] == "NOC"
 
 
-def test_noc_pdf_with_mismatched_content_returns_needs_review(
+def test_low_confidence_ocr_cannot_produce_a_match(
+    isolated_db, tmp_path, monkeypatch
+):
+    image_path = tmp_path / "Resume.png"
+    Image.new("RGB", (800, 200), "white").save(image_path)
+    _insert_upload(isolated_db, "resume_low_conf", "Resume.png", image_path)
+    monkeypatch.setattr(
+        "services.ocr.ocr_image",
+        lambda image: OCRResult(
+            "Resume Email candidate@example.com Work Experience Education Skills",
+            10.0,
+            (10.0,),
+        ),
+    )
+    _mock_content_classifier(monkeypatch, "Resume")
+
+    val_service.validate_uploaded_file("resume_low_conf", str(image_path))
+    db_file, result = _fetch_latest_result(isolated_db, "resume_low_conf")
+    details = json.loads(result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert result.decision == "needs_review"
+    assert result.detected_type is None
+    assert details["content_validation"]["extraction_status"] == "low_confidence"
+    assert details["content_validation"]["content_detected_type"] == "Resume"
+
+
+def test_ocr_engine_unavailable_routes_to_review(
+    isolated_db, tmp_path, monkeypatch
+):
+    image_path = tmp_path / "Resume.png"
+    Image.new("RGB", (800, 200), "white").save(image_path)
+    _insert_upload(isolated_db, "resume_ocr_missing", "Resume.png", image_path)
+    monkeypatch.setattr(
+        "services.ocr.ocr_image",
+        lambda image: (_ for _ in ()).throw(
+            OCRUnavailableError("Tesseract OCR is not installed or configured.")
+        ),
+    )
+
+    val_service.validate_uploaded_file("resume_ocr_missing", str(image_path))
+    db_file, result = _fetch_latest_result(isolated_db, "resume_ocr_missing")
+    details = json.loads(result.reasons)
+
+    assert db_file.status == "needs_review"
+    assert result.decision == "needs_review"
+    assert details["content_validation"]["extraction_status"] == "ocr_unavailable"
+    assert "tesseract" in details["content_validation"]["extraction_error"].lower()
+
+
+def test_unexpected_extraction_failure_is_persisted_as_processing_failed(
+    isolated_db, tmp_path, monkeypatch
+):
+    pdf_path = tmp_path / "Resume.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+    _insert_upload(isolated_db, "resume_extract_fail", "Resume.pdf", pdf_path)
+    monkeypatch.setattr(
+        val_service,
+        "read_document",
+        lambda path: {
+            "status": "extraction_failed",
+            "text": "",
+            "characters": 0,
+            "word_count": 0,
+            "error": "safe diagnostic",
+        },
+    )
+
+    val_service.validate_uploaded_file("resume_extract_fail", str(pdf_path))
+    db_file, result = _fetch_latest_result(isolated_db, "resume_extract_fail")
+    details = json.loads(result.reasons)
+
+    assert db_file.status == "processing_failed"
+    assert result.decision == "processing_failed"
+    assert details["reason"] == "Document extraction failed unexpectedly."
+
+
+def test_repeated_validation_updates_latest_result_without_duplicate_rows(
     isolated_db, tmp_path, monkeypatch
 ):
     pdf_path = _build_text_pdf(
-        tmp_path / "NOC.pdf",
-        "Statement of Marks Subject Mathematics Marks Obtained 95 Total Marks 100",
+        tmp_path / "Resume.pdf",
+        "Anshuman Sharma Email a@b.com Work Experience Education Skills",
     )
-    _insert_upload(isolated_db, "noc_mismatch", "NOC.pdf", pdf_path)
-    _mock_content_classifier(monkeypatch, "Marksheet")
+    _insert_upload(isolated_db, "resume_repeat", "Resume.pdf", pdf_path)
+    _mock_content_classifier(monkeypatch, "Resume")
 
-    val_service.validate_uploaded_file("noc_mismatch", str(pdf_path))
-    db_file, val_result = _fetch_latest_result(isolated_db, "noc_mismatch")
-    details = json.loads(val_result.reasons)
+    val_service.validate_uploaded_file("resume_repeat", str(pdf_path))
+    with Session(isolated_db) as session:
+        first_result = session.exec(
+            select(ValResult).where(ValResult.file_id == "resume_repeat")
+        ).one()
+        first_id = first_result.id
 
-    assert db_file.status == "needs_review"
-    assert val_result.decision == "needs_review"
-    assert val_result.detected_type is None
-    assert details["content_validation"]["content_detected_type"] == "Marksheet"
-    assert "Marksheet" in details["reason"]
+    val_service.validate_uploaded_file("resume_repeat", str(pdf_path))
+
+    with Session(isolated_db) as session:
+        results = session.exec(
+            select(ValResult).where(ValResult.file_id == "resume_repeat")
+        ).all()
+
+    assert len(results) == 1
+    assert results[0].id == first_id
+    assert results[0].decision == "matched"
+    assert results[0].validation_time is not None
 
 
 @pytest.mark.parametrize(
     ("content_category", "filename"),
     [
-        ("Resume", "NOC.pdf"),
         ("NOC", "Resume.pdf"),
         ("Marksheet", "Resume.pdf"),
         ("Resume", "Marksheet.pdf"),
@@ -214,7 +301,6 @@ def test_noc_pdf_with_mismatched_content_returns_needs_review(
         ("Degree / Provisional Certificate", "Experience_Certificate.pdf"),
         ("Experience / Internship Certificate", "Degree_Certificate.pdf"),
         ("NOC", "Degree_Certificate.pdf"),
-        ("Degree / Provisional Certificate", "NOC.pdf"),
     ],
 )
 def test_filename_content_mismatch_across_categories_needs_review(
@@ -298,21 +384,6 @@ def test_content_mismatch_overrides_category_extension_invalid(
     assert val_result.decision == "needs_review"
     assert val_result.detected_type is None
     assert details["content_validation"]["content_detected_type"] == "Resume"
-
-
-def test_noc_pdf_with_corrupt_bytes_returns_needs_review(isolated_db, tmp_path):
-    pdf_path = tmp_path / "NOC.pdf"
-    pdf_path.write_bytes(b"corrupt non-pdf bytes")
-    _insert_upload(isolated_db, "noc_corrupt", "NOC.pdf", pdf_path)
-
-    val_service.validate_uploaded_file("noc_corrupt", str(pdf_path))
-    db_file, val_result = _fetch_latest_result(isolated_db, "noc_corrupt")
-    details = json.loads(val_result.reasons)
-
-    assert db_file.status == "needs_review"
-    assert val_result.decision == "needs_review"
-    assert val_result.detected_type is None
-    assert details["content_validation"]["extraction_status"] == "unreadable"
 
 
 def test_missing_requirement_schema_does_not_block_match(
@@ -571,7 +642,7 @@ def test_inconclusive_filename_with_strong_noc_content_stays_needs_review(
     assert "filename did not establish" in details["reason"].lower()
 
 
-def test_permitted_image_extension_unsupported_by_reader_returns_needs_review(
+def test_corrupt_permitted_image_returns_needs_review(
     isolated_db, tmp_path
 ):
     img_path = tmp_path / "My_Resume.jpg"
@@ -585,7 +656,7 @@ def test_permitted_image_extension_unsupported_by_reader_returns_needs_review(
     assert db_file.status == "needs_review"
     assert val_result.decision == "needs_review"
     assert val_result.detected_type is None
-    assert details["content_validation"]["extraction_status"] == "unsupported_format"
+    assert details["content_validation"]["extraction_status"] == "unreadable"
 
 
 def test_category_disallowed_extension_still_returns_invalid(

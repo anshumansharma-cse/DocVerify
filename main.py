@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,19 +17,23 @@ from fastapi import (
 
 from sqlmodel import Session, select
 
-from database import BASE_DIR, fail_interrupted_uploads, get_session, init_db
+from database import engine, fail_interrupted_uploads, get_session, init_db
 from models import UploadedFile, Requirement, ValResult
 from services.val_service import validate_uploaded_file
+from settings import UPLOAD_DIR
 
 
 UPLOAD_CHUNK_SIZE = 1024 * 1024
-UPLOAD_DIR = BASE_DIR / "storage" / "uploads"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        UPLOAD_DIR.chmod(0o700)
+    except OSError:
+        logging.warning("Could not restrict permissions on the upload directory.")
     fail_interrupted_uploads()
     yield
 
@@ -96,15 +101,29 @@ def _mark_upload_failed(session: Session, file_id: str) -> None:
             return
         db_file.status = "processing_failed"
         session.add(db_file)
-        session.add(
-            ValResult(
-                file_id=file_id,
-                decision="processing_failed",
-                reasons=json.dumps({
-                    "reason": "Validation could not be scheduled.",
-                }),
+        prior = session.exec(
+            select(ValResult)
+            .where(ValResult.file_id == file_id)
+            .order_by(ValResult.id.desc())
+        ).first()
+        if prior is not None:
+            prior.decision = "processing_failed"
+            prior.detected_type = None
+            prior.confidence = None
+            prior.reasons = json.dumps({
+                "reason": "Validation could not be scheduled.",
+            })
+            session.add(prior)
+        else:
+            session.add(
+                ValResult(
+                    file_id=file_id,
+                    decision="processing_failed",
+                    reasons=json.dumps({
+                        "reason": "Validation could not be scheduled.",
+                    }),
+                )
             )
-        )
         session.commit()
     except Exception:
         session.rollback()
@@ -159,6 +178,18 @@ def root():
     }
 
 
+@app.get("/health")
+def health():
+    """Expose a minimal readiness check without returning internal details."""
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+    except Exception:
+        logging.exception("Database health check failed")
+        raise HTTPException(status_code=503, detail="Service unavailable") from None
+    return {"status": "ok"}
+
+
 # Upload endpoint
 @app.post("/upload")
 def upload(
@@ -181,7 +212,7 @@ def upload(
             raise HTTPException(status_code=400, detail="Unsupported file format")
 
         upload_root = UPLOAD_DIR.resolve()
-        upload_root.mkdir(parents=True, exist_ok=True)
+        upload_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         file_id = shortuuid.ShortUUID().random(length=12)
         persisted_file_id = file_id
         stored_filename = f"{file_id}{extension}"
@@ -189,7 +220,12 @@ def upload(
         if file_path.parent != upload_root:
             raise HTTPException(status_code=400, detail="Invalid upload path")
 
-        with file_path.open("xb") as destination:
+        descriptor = os.open(
+            file_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(descriptor, "wb") as destination:
             while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 destination.write(chunk)
 
@@ -219,7 +255,7 @@ def upload(
         )
 
         return {
-            "message": "File uploaded successfully",
+            "message": "File accepted for validation",
             "file_id": file_id,
             "original_filename": original_filename,
             "stored_filename": stored_filename,

@@ -53,6 +53,7 @@ class ValResult(SQLModel, table=True):
         default=None,
         sa_column=Column(
             DateTime,
-            server_default=text("CURRENT_TIMESTAMP")
+            server_default=text("CURRENT_TIMESTAMP"),
+            onupdate=text("CURRENT_TIMESTAMP"),
         )
     )

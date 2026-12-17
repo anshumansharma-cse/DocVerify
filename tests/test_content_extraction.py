@@ -169,7 +169,7 @@ def test_read_corrupt_docx_returns_unreadable(tmp_path):
     assert result["readable"] is False
 
 
-@pytest.mark.parametrize("filename", ["photo.jpg", "scan.png", "legacy.doc"])
+@pytest.mark.parametrize("filename", ["legacy.doc"])
 def test_read_unsupported_formats_return_unsupported_format(tmp_path, filename):
     file_path = tmp_path / filename
     file_path.write_bytes(b"dummy content")
@@ -182,6 +182,18 @@ def test_read_unsupported_formats_return_unsupported_format(tmp_path, filename):
     assert result["status"] == "unsupported_format"
     assert result["readable"] is False
     assert "not supported" in result["error"].lower() or "unsupported" in result["error"].lower()
+
+
+@pytest.mark.parametrize("filename", ["photo.jpg", "scan.png"])
+def test_corrupt_supported_images_return_unreadable(tmp_path, filename):
+    file_path = tmp_path / filename
+    file_path.write_bytes(b"dummy image bytes")
+
+    result = read_document(str(file_path))
+
+    assert result["status"] == "unreadable"
+    assert result["readable"] is False
+    assert result["error"] is not None
 
 
 def test_read_missing_file_returns_missing(tmp_path):

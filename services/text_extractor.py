@@ -1,4 +1,5 @@
 
+import logging
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -6,6 +7,8 @@ from docx import Document
 from docx.opc.exceptions import PackageNotFoundError
 from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError, PyPdfError
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentExtractionError(Exception):
@@ -24,35 +27,56 @@ class UnreadableDocumentError(DocumentExtractionError):
     """Raised when a document is corrupt or cannot be parsed."""
 
 
-def _extract_pdf_text(path: Path) -> str:
-    """Extract text from all pages of a PDF file."""
+def extract_pdf_pages(path: Path) -> list[tuple[str, bool]]:
+    """Extract page text and note whether each page contains image XObjects."""
     try:
         reader = PdfReader(str(path))
         if reader.is_encrypted:
             try:
                 if reader.decrypt("") == 0:
-                    raise EncryptedDocumentError(
-                        "PDF is encrypted and requires a password."
-                    )
+                    raise EncryptedDocumentError("PDF is encrypted and requires a password.")
             except EncryptedDocumentError:
                 raise
             except (PyPdfError, NotImplementedError) as exc:
-                raise EncryptedDocumentError(
-                    "PDF is encrypted and could not be decrypted."
-                ) from exc
+                raise EncryptedDocumentError("PDF is encrypted and could not be decrypted.") from exc
 
-        pages_text = [page.extract_text() or "" for page in reader.pages]
-        return "\n".join(pages_text).strip()
+        pages: list[tuple[str, bool]] = []
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            pages.append((text, _page_contains_images(page)))
+        return pages
     except EncryptedDocumentError:
         raise
     except FileNotDecryptedError as exc:
-        raise EncryptedDocumentError(
-            "PDF is encrypted and cannot be read."
-        ) from exc
+        raise EncryptedDocumentError("PDF is encrypted and cannot be read.") from exc
     except (PyPdfError, OSError, ValueError) as exc:
-        raise UnreadableDocumentError(
-            f"Could not read PDF document: {exc}"
-        ) from exc
+        logger.info("PDF extraction failed for %s: %s", path.name, exc)
+        raise UnreadableDocumentError("Could not read PDF document.") from exc
+
+
+def _page_contains_images(page) -> bool:
+    """Check page resources for image XObjects without decoding image data."""
+    try:
+        resources = page.get("/Resources")
+        if hasattr(resources, "get_object"):
+            resources = resources.get_object()
+        objects = resources.get("/XObject") if resources else None
+        if hasattr(objects, "get_object"):
+            objects = objects.get_object()
+        if not objects:
+            return False
+        for reference in objects.values():
+            image_object = reference.get_object() if hasattr(reference, "get_object") else reference
+            if image_object.get("/Subtype") == "/Image":
+                return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return False
+
+
+def _extract_pdf_text(path: Path) -> str:
+    """Extract text from all pages of a PDF file."""
+    return "\n".join(text for text, _ in extract_pdf_pages(path)).strip()
 
 
 def _collect_table_text(tables) -> list[str]:
@@ -82,9 +106,8 @@ def _extract_docx_text(path: Path) -> str:
     try:
         document = Document(str(path))
     except (PackageNotFoundError, BadZipFile, OSError, ValueError, KeyError) as exc:
-        raise UnreadableDocumentError(
-            f"Could not read DOCX document: {exc}"
-        ) from exc
+        logger.info("DOCX extraction failed for %s: %s", path.name, exc)
+        raise UnreadableDocumentError("Could not read DOCX document.") from exc
 
     parts: list[str] = []
 

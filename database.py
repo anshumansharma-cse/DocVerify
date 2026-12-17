@@ -1,16 +1,14 @@
 # database
 
 import json
-from pathlib import Path
-
+import logging
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine, select
 
-# Root directory
-BASE_DIR = Path(__file__).parent.resolve()
+from settings import BASE_DIR, DATABASE_PATH
 
 # Database file location
-DB_PATH = BASE_DIR / "test.db"
+DB_PATH = DATABASE_PATH
 
 DATABASE_URL = f"sqlite:///{DB_PATH}"
 
@@ -43,7 +41,12 @@ def init_db() -> None:
     """Create missing tables and seed missing default checklist categories."""
     from models import Requirement
 
+    DB_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     SQLModel.metadata.create_all(engine)
+    try:
+        DB_PATH.chmod(0o600)
+    except OSError:
+        logging.warning("Could not restrict permissions on the SQLite database file.")
 
     with Session(engine) as session:
         existing_names = {
@@ -74,18 +77,31 @@ def fail_interrupted_uploads() -> None:
         for uploaded in interrupted:
             uploaded.status = "processing_failed"
             session.add(uploaded)
-            session.add(
-                ValResult(
-                    file_id=uploaded.id,
-                    decision="processing_failed",
-                    reasons=json.dumps({
-                        "reason": (
-                            "Validation was interrupted before the previous "
-                            "application process completed."
-                        ),
-                    }),
+            reason = json.dumps({
+                "reason": (
+                    "Validation was interrupted before the previous "
+                    "application process completed."
+                ),
+            })
+            prior = session.exec(
+                select(ValResult)
+                .where(ValResult.file_id == uploaded.id)
+                .order_by(ValResult.id.desc())
+            ).first()
+            if prior is None:
+                session.add(
+                    ValResult(
+                        file_id=uploaded.id,
+                        decision="processing_failed",
+                        reasons=reason,
+                    )
                 )
-            )
+            else:
+                prior.detected_type = None
+                prior.confidence = None
+                prior.decision = "processing_failed"
+                prior.reasons = reason
+                session.add(prior)
         session.commit()
 
 

@@ -59,6 +59,36 @@ def find_requirement(
     )
 
 
+def _persist_result(
+    session: Session,
+    file_id: str,
+    *,
+    detected_type: str | None,
+    confidence: float | None,
+    decision: str,
+    reasons: str,
+) -> None:
+    """Update the latest result for an upload instead of duplicating job rows."""
+    result = session.exec(
+        select(ValResult)
+        .where(ValResult.file_id == file_id)
+        .order_by(ValResult.id.desc())
+    ).first()
+    if result is None:
+        result = ValResult(
+            file_id=file_id,
+            detected_type=detected_type,
+            confidence=confidence,
+            decision=decision,
+            reasons=reasons,
+        )
+    result.detected_type = detected_type
+    result.confidence = confidence
+    result.decision = decision
+    result.reasons = reasons
+    session.add(result)
+
+
 def _reconcile_stage1_and_stage2(
     stage1_detected_type: str | None,
     stage1_decision: str,
@@ -167,6 +197,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
             allowed_extensions = []
             content_validation = None
             requirement_evaluation = None
+            doc_info = None
 
             decision = "needs_review"
             reason = ""
@@ -200,6 +231,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                     for requirement in requirements
                 ]
 
+                # 4. Every category, including NOC, follows the same pipeline.
+                # Filename matching identifies/suggests a category; it never
+                # bypasses document extraction or content-based validation.
                 # 4. First attempt: rule-based filename matching.
                 detected_type, matched_alias = match_filename(
                     db_file.original_filename,
@@ -282,7 +316,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "Semantic filename matching completed.",
                         )
 
-                    except Exception as exc:
+                    except Exception:
 
                         logger.exception(
                             "Semantic filename matching failed for %s",
@@ -292,12 +326,9 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         detected_type = None
                         decision = "needs_review"
 
-                        reason = (
-                            "Semantic filename matching could not "
-                            f"be completed: {exc}"
-                        )
+                        reason = "Semantic filename matching could not be completed."
                         requirement_evaluation = {
-                            "error": f"Semantic filename matching failed: {exc}",
+                            "error": "Semantic filename matching failed.",
                         }
 
                 stage1_detected_type = detected_type
@@ -401,38 +432,15 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 # its extension is invalid, so conflicting content can require review.
                 if decision != "invalid" or stage1_detected_type is not None:
                     doc_info = read_document(str(path))
-                    if doc_info["status"] != "ok":
-                        if decision != "invalid":
-                            detected_type = None
-                            decision = "needs_review"
-                            reason = doc_info["error"] or (
-                                "Document content could not be extracted. "
-                                "Manual review required."
-                            )
-                        content_validation = {
-                            "executed": True,
-                            "extraction_status": doc_info["status"],
-                            "characters": doc_info["characters"],
-                            "word_count": doc_info["word_count"],
-                            "content_detected_type": None,
-                            "content_suggested_type": None,
-                            "content_method": None,
-                            "content_similarity": None,
-                            "ambiguity_margin": None,
-                            "matched_cues": [],
-                            "content_matches": [],
-                            "content_reason": reason,
-                        }
-                        requirement_evaluation = {
-                            "error": f"Content extraction failed: {doc_info['status']}",
-                        }
-                    else:
+                    extraction_status = doc_info.get("status", "unreadable")
+                    extracted_text = doc_info.get("text", "")
+                    if extracted_text:
                         try:
                             content_result = classify_document_content(
-                                text=doc_info["text"],
+                                text=extracted_text,
                                 requirement_names=requirement_names,
                             )
-                        except Exception as exc:
+                        except Exception:
                             logger.exception(
                                 "Content identification failed for %s",
                                 file_id,
@@ -445,10 +453,10 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 "ambiguity_margin": None,
                                 "matched_cues": [],
                                 "matches": [],
-                                "reason": f"Content identification could not be completed: {exc}",
+                                "reason": "Content identification could not be completed.",
                             }
                             requirement_evaluation = {
-                                "error": f"Content identification failed: {exc}",
+                                "error": "Content identification failed.",
                             }
 
                         content_detected_type = content_result.get(
@@ -465,20 +473,58 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 stage1_reason=stage1_reason,
                                 content_result=content_result,
                             )
-                        content_validation = {
-                            "executed": True,
-                            "extraction_status": doc_info["status"],
-                            "characters": doc_info["characters"],
-                            "word_count": doc_info["word_count"],
-                            "content_detected_type": content_result.get("content_detected_type"),
-                            "content_suggested_type": content_result.get("content_suggested_type"),
-                            "content_method": content_result.get("content_method"),
-                            "content_similarity": content_result.get("content_similarity"),
-                            "ambiguity_margin": content_result.get("ambiguity_margin"),
-                            "matched_cues": content_result.get("matched_cues", []),
-                            "content_matches": content_result.get("matches", []),
-                            "content_reason": content_result.get("reason"),
+                        if extraction_status != "ok" and decision != "invalid":
+                            detected_type = None
+                            decision = "needs_review"
+                            reason = (
+                                doc_info.get("error")
+                                or "Document extraction was incomplete or uncertain; manual review is required."
+                            )
+                    else:
+                        content_result = {
+                            "content_detected_type": None,
+                            "content_suggested_type": None,
+                            "content_method": None,
+                            "content_similarity": None,
+                            "ambiguity_margin": None,
+                            "matched_cues": [],
+                            "matches": [],
+                            "reason": doc_info.get("error") or "No readable document text was extracted.",
                         }
+                        if decision != "invalid":
+                            detected_type = None
+                            decision = "needs_review"
+                            reason = content_result["reason"]
+                        requirement_evaluation = {
+                            "error": f"Content extraction status: {extraction_status}.",
+                        }
+
+                    content_validation = {
+                        "executed": True,
+                        "extraction_status": extraction_status,
+                        "characters": doc_info.get("characters", len(extracted_text)),
+                        "word_count": doc_info.get("word_count", len(extracted_text.split())),
+                        "source_format": doc_info.get("source_format"),
+                        "extraction_method": doc_info.get("method"),
+                        "ocr_used": doc_info.get("ocr_used", False),
+                        "ocr_confidence": doc_info.get("ocr_confidence"),
+                        "page_count": doc_info.get("page_count"),
+                        "pages": doc_info.get("pages", []),
+                        "extraction_warnings": doc_info.get("warnings", []),
+                        "extraction_error": doc_info.get("error"),
+                        "content_detected_type": content_result.get("content_detected_type"),
+                        "content_suggested_type": content_result.get("content_suggested_type"),
+                        "content_method": content_result.get("content_method"),
+                        "content_similarity": content_result.get("content_similarity"),
+                        "ambiguity_margin": content_result.get("ambiguity_margin"),
+                        "matched_cues": content_result.get("matched_cues", []),
+                        "content_matches": content_result.get("matches", []),
+                        "content_reason": content_result.get("reason"),
+                    }
+                    if extraction_status == "extraction_failed" and decision != "invalid":
+                        detected_type = None
+                        decision = "processing_failed"
+                        reason = "Document extraction failed unexpectedly."
 
                 # 8. Requirement schema diagnostics (Phase 2C is OUT OF SCOPE
                 # for the validation decision).
@@ -500,13 +546,13 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                     document_text=doc_info["text"],
                                 )
                                 requirement_evaluation = eval_result.to_dict()
-                            except Exception as exc:
+                            except Exception:
                                 logger.exception(
                                     "Requirement evaluation failed for %s",
                                     file_id,
                                 )
                                 requirement_evaluation = {
-                                    "error": f"Requirement evaluation could not be completed: {exc}",
+                                    "error": "Requirement evaluation could not be completed.",
                                     "category": detected_type,
                                 }
                         else:
@@ -522,7 +568,6 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "schema_lookup": schema_lookup,
                             "category": detected_type,
                         }
-
             # 9. Save validation details.
             validation_details = {
                 "validation_method": validation_method,
@@ -533,12 +578,25 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 "similarity": similarity,
                 "matches": matches,
                 "reason": reason,
+                "extraction": (
+                    {
+                        "method": doc_info.get("method"),
+                        "status": doc_info.get("status"),
+                        "source_format": doc_info.get("source_format"),
+                        "ocr_used": doc_info.get("ocr_used", False),
+                        "ocr_confidence": doc_info.get("ocr_confidence"),
+                        "warnings": doc_info.get("warnings", []),
+                    }
+                    if doc_info is not None
+                    else None
+                ),
                 "content_validation": content_validation,
                 "requirement_evaluation": requirement_evaluation,
             }
 
-            validation = ValResult(
-                file_id=file_id,
+            _persist_result(
+                session,
+                file_id,
                 detected_type=detected_type,
                 confidence=similarity,
                 decision=decision,
@@ -547,7 +605,6 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
             db_file.status = decision
 
-            session.add(validation)
             session.add(db_file)
             session.commit()
 
@@ -580,19 +637,18 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 if db_file:
                     db_file.status = "processing_failed"
                     session.add(db_file)
-                    session.add(
-                        ValResult(
-                            file_id=file_id,
-                            detected_type=None,
-                            confidence=None,
-                            decision="processing_failed",
-                            reasons=json.dumps({
-                                "reason": (
-                                    "Validation could not be completed due "
-                                    "to an internal processing error."
-                                ),
-                            }),
-                        )
+                    _persist_result(
+                        session,
+                        file_id,
+                        detected_type=None,
+                        confidence=None,
+                        decision="processing_failed",
+                        reasons=json.dumps({
+                            "reason": (
+                                "Validation could not be completed due "
+                                "to an internal processing error."
+                            ),
+                        }),
                     )
                     session.commit()
 

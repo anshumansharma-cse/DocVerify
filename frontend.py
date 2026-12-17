@@ -7,16 +7,15 @@ from pathlib import Path
 
 import requests
 import streamlit as st
+from settings import API_URL, DATABASE_PATH
 
 
 # --------------------------------------------------
 # CONFIGURATION
 # --------------------------------------------------
 
-BASE_DIR = Path(__file__).parent.resolve()
-DB = BASE_DIR / "test.db"
-
-API = "http://127.0.0.1:8000"
+DB = DATABASE_PATH
+API = API_URL
 
 st.set_page_config(
     page_title="DOCVERIFY",
@@ -145,7 +144,13 @@ def get_dashboard_counts():
                 THEN 1 END) AS invalid,
 
             COUNT(CASE WHEN current_status = 'processing_failed'
-                THEN 1 END) AS failed
+                THEN 1 END) AS failed,
+
+            COUNT(CASE WHEN current_status = 'processing'
+                THEN 1 END) AS processing,
+
+            COUNT(CASE WHEN current_status = 'uploaded'
+                THEN 1 END) AS uploaded
 
         FROM (
             SELECT
@@ -259,8 +264,8 @@ def get_status_display(item):
         "needs_review": ("🟡", "NEEDS REVIEW", "warning"),
         "invalid": ("🔴", "INVALID", "error"),
         "processing": ("🔄", "PROCESSING", "info"),
-        "uploaded": ("⏳", "PENDING", "info"),
-        "processing_failed": ("🔴", "FAILED", "error"),
+        "uploaded": ("⏳", "UPLOADED", "info"),
+        "processing_failed": ("🔴", "PROCESSING FAILED", "error"),
     }
 
     return status_map.get(
@@ -312,7 +317,7 @@ st.divider()
 
 st.subheader("Dashboard Overview")
 
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5, col6 = st.columns(6)
 
 col1.metric(
     "✓ Valid",
@@ -332,6 +337,16 @@ col3.metric(
 col4.metric(
     "⚠ Failed",
     counts["failed"],
+)
+
+col5.metric(
+    "↻ Processing",
+    counts["processing"],
+)
+
+col6.metric(
+    "⏳ Uploaded",
+    counts["uploaded"],
 )
 
 st.divider()
@@ -400,9 +415,9 @@ else:
 
                 result = response.json()
 
-                st.success(
-                    f"Uploaded: {file.name}"
-                    f" | ID: {result.get('file_id', 'N/A')}"
+                st.info(
+                    f"Accepted for validation: {file.name}"
+                    f" | Status: {result.get('status', 'uploaded')}"
                 )
 
                 uploaded_count += 1
@@ -431,10 +446,9 @@ else:
             )
 
         if uploaded_count:
-            st.info(
-                f"{uploaded_count} file(s) uploaded. "
-                "Background validation has been scheduled. "
-                "Refresh shortly to see the results."
+            st.caption(
+                f"{uploaded_count} file(s) accepted. They may remain uploaded "
+                "or processing until validation finishes; refresh for persisted results."
             )
 
         if failed_count:
@@ -593,12 +607,51 @@ else:
                     content_info = details.get("content_validation")
                     if isinstance(content_info, dict) and content_info.get("executed"):
                         st.markdown("---")
-                        st.write("**Content Identification (Phase 2A)**")
+                        st.write("**Extraction and Content Identification**")
+                        st.write(
+                            "**Extraction method:**",
+                            content_info.get("extraction_method") or "Not available",
+                        )
+                        st.write(
+                            "**Source format:**",
+                            content_info.get("source_format") or "Not available",
+                        )
                         st.write(
                             "**Extraction status:**",
                             f"{content_info.get('extraction_status', 'unknown')} "
                             f"({content_info.get('characters', 0)} chars)",
                         )
+                        st.write(
+                            "**OCR executed:**",
+                            "Yes" if content_info.get("ocr_used") else "No",
+                        )
+                        confidence = content_info.get("ocr_confidence")
+                        if confidence is not None:
+                            st.write(
+                                "**OCR mean word confidence:**",
+                                f"{confidence:.2f} / 100 (raw Tesseract score; not calibrated probability)",
+                            )
+                        page_count = content_info.get("page_count")
+                        if page_count is not None:
+                            st.write("**Pages:**", page_count)
+                        for warning in content_info.get("extraction_warnings", [])[:5]:
+                            st.warning(warning)
+                        page_diagnostics = content_info.get("pages", [])
+                        if page_diagnostics:
+                            with st.expander("Page extraction diagnostics"):
+                                for page in page_diagnostics:
+                                    st.write(
+                                        f"Page {page.get('page_number')}: "
+                                        f"{page.get('method')} — {page.get('status')}, "
+                                        f"{page.get('characters')} characters"
+                                    )
+                                    if page.get("confidence") is not None:
+                                        st.caption(
+                                            "Raw Tesseract confidence: "
+                                            f"{page['confidence']:.2f} / 100"
+                                        )
+                                    if page.get("warning"):
+                                        st.warning(page["warning"])
                         st.write(
                             "**Content identified category:**",
                             content_info.get("content_detected_type") or "Not identified",
