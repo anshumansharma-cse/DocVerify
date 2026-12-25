@@ -1,20 +1,22 @@
+# frontend
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 
 import requests
 import streamlit as st
+from settings import API_URL, DATABASE_PATH
+from frontend_visuals import ranked_visual_candidates
 
 
 # --------------------------------------------------
 # CONFIGURATION
 # --------------------------------------------------
 
-BASE_DIR = Path(__file__).parent.resolve()
-DB = BASE_DIR / "test.db"
-
-API = "http://127.0.0.1:8000"
+DB = DATABASE_PATH
+API = API_URL
 
 st.set_page_config(
     page_title="DOCVERIFY",
@@ -148,7 +150,11 @@ def get_dashboard_counts():
         FROM (
             SELECT
                 u.id,
-                COALESCE(v.decision, u.status) AS current_status
+                CASE
+                    WHEN u.status = 'uploaded' AND v.decision IS NOT NULL
+                        THEN v.decision
+                    ELSE COALESCE(u.status, v.decision)
+                END AS current_status
 
             FROM UploadedFile u
 
@@ -242,15 +248,19 @@ def get_status_display(item):
     decision = item["decision"]
     status = item["status"]
 
-    current = decision or status or "uploaded"
+    current = (
+        decision
+        if status in (None, "uploaded") and decision
+        else status or decision or "uploaded"
+    )
 
     status_map = {
         "matched": ("🟢", "VALID", "success"),
         "needs_review": ("🟡", "NEEDS REVIEW", "warning"),
         "invalid": ("🔴", "INVALID", "error"),
         "processing": ("🔄", "PROCESSING", "info"),
-        "uploaded": ("⏳", "PENDING", "info"),
-        "processing_failed": ("🔴", "FAILED", "error"),
+        "uploaded": ("⏳", "UPLOADED", "info"),
+        "processing_failed": ("🔴", "PROCESSING FAILED", "error"),
     }
 
     return status_map.get(
@@ -268,8 +278,9 @@ try:
     history = get_upload_history()
     allowed_extensions = get_allowed_extensions()
 
-except (sqlite3.Error, FileNotFoundError) as error:
-    st.error(f"Could not load dashboard data: {error}")
+except (sqlite3.Error, FileNotFoundError):
+    logging.exception("Could not load dashboard data")
+    st.error("Could not load dashboard data. Check that the API initialized the database.")
     st.stop()
 
 
@@ -389,9 +400,9 @@ else:
 
                 result = response.json()
 
-                st.success(
-                    f"Uploaded: {file.name}"
-                    f" | ID: {result.get('file_id', 'N/A')}"
+                st.info(
+                    f"Accepted for validation: {file.name}"
+                    f" | Status: {result.get('status', 'uploaded')}"
                 )
 
                 uploaded_count += 1
@@ -420,10 +431,9 @@ else:
             )
 
         if uploaded_count:
-            st.info(
-                f"{uploaded_count} file(s) uploaded. "
-                "Background validation has been scheduled. "
-                "Refresh shortly to see the results."
+            st.caption(
+                f"{uploaded_count} file(s) accepted. They may remain uploaded "
+                "or processing until validation finishes; refresh for persisted results."
             )
 
         if failed_count:
@@ -525,7 +535,10 @@ else:
                             )
                         suggested_type = details.get("suggested_type")
                         if suggested_type:
-                            st.write("**Suggested category:**", suggested_type)
+                            st.write(
+                                "**Filename suggested category (unconfirmed):**",
+                                suggested_type,
+                            )
                         matches = details.get("matches", [])
                         if matches:
                             st.write("**Top filename matches:**")
@@ -578,6 +591,165 @@ else:
                         "**Validation reason:**",
                         details.get("reason", "Not available"),
                     )
+
+                    visual_info = details.get("visual_validation")
+                    if isinstance(visual_info, dict):
+                        st.markdown("---")
+                        st.write("**Visual validation evidence**")
+                        st.write(
+                            "**Visual analysis status:**",
+                            visual_info.get("visual_status", "not available"),
+                        )
+                        visual_candidates = ranked_visual_candidates(visual_info)
+                        if visual_info.get("visual_executed") and visual_candidates:
+                            top_candidate = visual_candidates[0]
+                            st.write(
+                                "**Suggested visual category (unconfirmed):** "
+                                f"{top_candidate['requirement_name']} "
+                                f"(cosine similarity: {top_candidate['similarity']})"
+                            )
+                            st.write(
+                                "**Visual ranking (cosine similarity; not calibrated confidence):**"
+                            )
+                            for candidate in visual_candidates:
+                                st.write(
+                                    f"- {candidate['requirement_name']}: "
+                                    f"{candidate['similarity']}"
+                                )
+                            margin = visual_info.get("visual_top1_top2_margin")
+                            if margin is not None:
+                                st.write("**Top-two visual margin:**", margin)
+                        reconciliation = details.get("reconciliation")
+                        visual_decision_reason = (
+                            reconciliation.get("explanation")
+                            if isinstance(reconciliation, dict)
+                            else None
+                        )
+                        st.write(
+                            "**Visual decision reason:**",
+                            visual_decision_reason
+                            or visual_info.get("reason")
+                            or "Not available",
+                        )
+
+                    content_info = details.get("content_validation")
+                    if isinstance(content_info, dict) and content_info.get("executed"):
+                        st.markdown("---")
+                        st.write("**Extraction and Content Identification**")
+                        st.write(
+                            "**Extraction method:**",
+                            content_info.get("extraction_method") or "Not available",
+                        )
+                        st.write(
+                            "**Source format:**",
+                            content_info.get("source_format") or "Not available",
+                        )
+                        st.write(
+                            "**Extraction status:**",
+                            f"{content_info.get('extraction_status', 'unknown')} "
+                            f"({content_info.get('characters', 0)} chars)",
+                        )
+                        st.write(
+                            "**OCR executed:**",
+                            "Yes" if content_info.get("ocr_used") else "No",
+                        )
+                        confidence = content_info.get("ocr_confidence")
+                        if confidence is not None:
+                            st.write(
+                                "**OCR mean word confidence:**",
+                                f"{confidence:.2f} / 100 (raw Tesseract score; not calibrated probability)",
+                            )
+                        page_count = content_info.get("page_count")
+                        if page_count is not None:
+                            st.write("**Pages:**", page_count)
+                        for warning in content_info.get("extraction_warnings", [])[:5]:
+                            st.warning(warning)
+                        page_diagnostics = content_info.get("pages", [])
+                        if page_diagnostics:
+                            with st.expander("Page extraction diagnostics"):
+                                for page in page_diagnostics:
+                                    st.write(
+                                        f"Page {page.get('page_number')}: "
+                                        f"{page.get('method')} — {page.get('status')}, "
+                                        f"{page.get('characters')} characters"
+                                    )
+                                    if page.get("confidence") is not None:
+                                        st.caption(
+                                            "Raw Tesseract confidence: "
+                                            f"{page['confidence']:.2f} / 100"
+                                        )
+                                    if page.get("warning"):
+                                        st.warning(page["warning"])
+                        st.write(
+                            "**Content identified category:**",
+                            content_info.get("content_detected_type") or "Not identified",
+                        )
+                        content_suggested = content_info.get("content_suggested_type")
+                        if content_suggested:
+                            st.write("**Content suggested category:**", content_suggested)
+                        content_sim = content_info.get("content_similarity")
+                        if content_sim is not None:
+                            st.write("**Content semantic similarity:**", f"{content_sim:.4f}")
+                        matched_cues = content_info.get("matched_cues") or []
+                        if matched_cues:
+                            st.write("**Matched content cues:**", ", ".join(matched_cues))
+                        if content_info.get("content_reason"):
+                            st.write("**Content reason:**", content_info.get("content_reason"))
+
+                    requirement_eval = details.get("requirement_evaluation")
+                    if isinstance(requirement_eval, dict):
+                        st.markdown("---")
+                        st.write("**Requirement Schema Diagnostics (informational — does not affect the validation decision)**")
+                        if requirement_eval.get("error"):
+                            st.write("**Status:**", requirement_eval["error"])
+                        elif requirement_eval.get("schema_lookup"):
+                            lookup = requirement_eval["schema_lookup"]
+                            st.write(
+                                "**Detected category:**",
+                                requirement_eval.get("category", "Not identified"),
+                            )
+                            st.write(
+                                "**Requirement schema:**",
+                                lookup.get("schema_status") or "not configured",
+                            )
+                            if lookup.get("reason"):
+                                st.write("**Schema reason:**", lookup["reason"])
+                        else:
+                            st.write(
+                                "**Detected category:**",
+                                requirement_eval.get("category", "Not identified"),
+                            )
+                            st.write(
+                                "**Requirement decision:**",
+                                requirement_eval.get("overall_decision", "unknown"),
+                            )
+                            if requirement_eval.get("overall_reason"):
+                                st.write(
+                                    "**Requirement summary:**",
+                                    requirement_eval["overall_reason"],
+                                )
+                            problem_fields = [
+                                fe
+                                for fe in requirement_eval.get("field_evaluations", [])
+                                if fe.get("outcome") in ("missing", "uncertain")
+                            ]
+                            for fe in problem_fields[:5]:
+                                st.write(
+                                    f"- **{fe.get('label', fe.get('field_id'))}** "
+                                    f"({fe.get('outcome')}): {fe.get('reason')}"
+                                )
+                            problem_groups = [
+                                ge
+                                for ge in requirement_eval.get(
+                                    "alternative_group_evaluations", []
+                                )
+                                if ge.get("outcome") in ("missing", "uncertain")
+                            ]
+                            for ge in problem_groups[:5]:
+                                st.write(
+                                    f"- **{ge.get('label', ge.get('group_id'))}** "
+                                    f"({ge.get('outcome')}): {ge.get('reason')}"
+                                )
                 else:
                     st.info(
                         "Validation is pending or no structured "

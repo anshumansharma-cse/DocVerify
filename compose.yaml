@@ -1,0 +1,90 @@
+services:
+  api:
+    build: .
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DOCVERIFY_DATABASE_PATH: /data/db/docverify.db
+      DOCVERIFY_UPLOAD_DIR: /data/uploads
+      DOCVERIFY_VISUAL_MODEL_DIR: /models/vision_encoder
+      DOCVERIFY_TEXT_EMBEDDING_CACHE_DIR: /models/text_embeddings
+      DOCVERIFY_TESSERACT_CMD: /usr/bin/tesseract
+      HF_HOME: /models/huggingface
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+    volumes:
+      - docverify_database:/data/db
+      - docverify_uploads:/data/uploads
+      - docverify_models:/models
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frontend:
+    build: .
+    command:
+      [
+        "streamlit", "run", "frontend.py",
+        "--server.address", "0.0.0.0",
+        "--server.port", "8501",
+        "--server.headless", "true",
+      ]
+    environment:
+      DOCVERIFY_DATABASE_PATH: /data/db/docverify.db
+      DOCVERIFY_API_URL: http://api:8000
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    ports:
+      - "127.0.0.1:${DOCVERIFY_FRONTEND_HOST_PORT:-8501}:8501"
+    volumes:
+      - docverify_database:/data/db:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  docverify_database:
+  docverify_uploads:
+  docverify_models:

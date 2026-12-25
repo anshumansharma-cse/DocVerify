@@ -43,7 +43,7 @@ class ValResult(SQLModel, table=True):
     __tablename__ = "ValResults"
 
     id: int | None = Field(default=None, primary_key=True)
-    file_id: str
+    file_id: str = Field(foreign_key="UploadedFile.id", index=True)
     detected_type: str | None = None
     confidence: float | None = None
     decision: str
@@ -53,6 +53,7 @@ class ValResult(SQLModel, table=True):
         default=None,
         sa_column=Column(
             DateTime,
-            server_default=text("CURRENT_TIMESTAMP")
+            server_default=text("CURRENT_TIMESTAMP"),
+            onupdate=text("CURRENT_TIMESTAMP"),
         )
     )

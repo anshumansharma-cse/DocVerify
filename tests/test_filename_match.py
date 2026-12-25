@@ -1,5 +1,5 @@
 
-from services.filename_match import match_filename
+from services.filename_match import find_filename_categories, match_filename
 
 
 # Simulated checklist categories from the Requirements table.
@@ -92,6 +92,17 @@ def test_degree_certificate():
     ) == ("Degree / Provisional Certificate", "degree certificate")
 
 
+def test_id_suffix_matches_identity_proof():
+    assert match_filename(
+        "Anshuman_Sharma_SRM_id.jpeg",
+        REQUIREMENTS,
+    ) == ("Identity Proof", "id")
+    assert match_filename(
+        "bijendra_id.jpg",
+        REQUIREMENTS,
+    ) == ("Identity Proof", "id")
+
+
 # --------------------------------------------------
 # NEGATIVE TESTS
 # --------------------------------------------------
@@ -110,6 +121,13 @@ def test_unknown_filename():
     ) == (None, None)
 
 
+def test_filename_matching_multiple_categories_is_ambiguous():
+    filename = "16_mismatch_noc_filename_resume_content.docx"
+
+    assert find_filename_categories(filename, REQUIREMENTS) == {"NOC", "Resume"}
+    assert match_filename(filename, REQUIREMENTS) == (None, None)
+
+
 def test_noc_not_in_requirements():
     categories_without_noc = [
         "Resume",
@@ -120,3 +138,13 @@ def test_noc_not_in_requirements():
         "NOC.pdf",
         categories_without_noc
     ) == (None, None)
+
+
+def test_bottle_filename_alias_routes_only_when_bottle_is_configured():
+    requirements = ["Bottle", "Monitor", "Fire Extinguisher"]
+
+    assert match_filename("MyBottle.jpg", requirements) == ("Bottle", "my bottle")
+    assert match_filename("My_Bottle.jpg", requirements) == ("Bottle", "my bottle")
+    assert match_filename("AnshumanBottle.jpg", requirements) == (None, None)
+    assert match_filename("CCTV_1.jpg", requirements) == (None, None)
+    assert match_filename("Bottle.jpg", ["Monitor"]) == (None, None)

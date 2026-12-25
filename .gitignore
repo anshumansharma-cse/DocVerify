@@ -42,3 +42,7 @@ storage/uploads/*
 build/
 dist/
 *.egg-info/
+
+# Docker runtime data and model artifacts
+model-artifacts/
+docker-data/
