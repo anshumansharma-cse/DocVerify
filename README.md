@@ -288,11 +288,9 @@ the real model and sends those images through `/upload`, then checks the
 persisted status and diagnostics. Model-backed checks skip when those optional
 artifacts are unavailable; standard tests do not download model files.
 Document/NOC upload tests use generated PDF/DOCX samples and controlled OCR or
-content-classification responses where noted in the tests. The executed image
-rankings, policy outcomes, missing hard-negative categories, and limitations
-are in the historical [manual QA matrix](experiments/manual_qa_matrix.md),
-which depends on the excluded QA dataset.
+content-classification responses where noted in the tests. 
 
+The executed image rankings, policy outcomes, missing hard-negative categories, and limitations were evaluated using a historical manual QA matrix that depends on the excluded QA dataset and is not included in this release repository.
 ### Supervisor manual-test checklist
 
 1. Confirm `Requirements` has the expected image-only allowlists for Bottle,
