@@ -138,3 +138,13 @@ def test_noc_not_in_requirements():
         "NOC.pdf",
         categories_without_noc
     ) == (None, None)
+
+
+def test_bottle_filename_alias_routes_only_when_bottle_is_configured():
+    requirements = ["Bottle", "Monitor", "Fire Extinguisher"]
+
+    assert match_filename("MyBottle.jpg", requirements) == ("Bottle", "my bottle")
+    assert match_filename("My_Bottle.jpg", requirements) == ("Bottle", "my bottle")
+    assert match_filename("AnshumanBottle.jpg", requirements) == (None, None)
+    assert match_filename("CCTV_1.jpg", requirements) == (None, None)
+    assert match_filename("Bottle.jpg", ["Monitor"]) == (None, None)

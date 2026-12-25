@@ -19,11 +19,43 @@ from sqlmodel import Session, select
 
 from database import engine, fail_interrupted_uploads, get_session, init_db
 from models import UploadedFile, Requirement, ValResult
+from services.requirement_routing import (
+    SUPPORTED_UPLOAD_EXTENSIONS,
+    globally_allowed_extensions,
+    supported_upload_extension,
+)
 from services.val_service import validate_uploaded_file
-from settings import UPLOAD_DIR
+from services.visual_encoder import VisualEncoderService
+from settings import UPLOAD_DIR, VISUAL_MODEL_DIR
 
 
 UPLOAD_CHUNK_SIZE = 1024 * 1024
+logger = logging.getLogger(__name__)
+
+
+def _initialize_visual_encoder(app: FastAPI) -> None:
+    if getattr(app.state, "visual_encoder_initialized", False):
+        return
+
+    app.state.visual_encoder_initialized = True
+    app.state.visual_encoder = None
+    if not VISUAL_MODEL_DIR.is_dir():
+        logger.warning(
+            "Optional SigLIP vision encoder is unavailable because its local artifact is missing; "
+            "the API will continue without visual inference."
+        )
+        return
+
+    try:
+        app.state.visual_encoder = VisualEncoderService(VISUAL_MODEL_DIR)
+    except Exception:
+        logger.exception(
+            "Could not load the optional SigLIP vision encoder; "
+            "the API will continue without visual inference."
+        )
+        return
+
+    logger.info("Optional SigLIP vision encoder loaded.")
 
 
 @asynccontextmanager
@@ -35,6 +67,7 @@ async def lifespan(_app: FastAPI):
     except OSError:
         logging.warning("Could not restrict permissions on the upload directory.")
     fail_interrupted_uploads()
+    _initialize_visual_encoder(_app)
     yield
 
 
@@ -135,38 +168,11 @@ def _mark_upload_failed(session: Session, file_id: str) -> None:
 
 # Fetch globally allowed extensions from DB checklist
 def get_allowed_extensions(session: Session) -> set[str]:
-    """Fetch and normalize globally allowed extensions from the DB checklist."""
+    """Fetch the configured union; target-specific validation happens later."""
     requirements = session.exec(
         select(Requirement)
     ).all()
-
-    allowed_extensions = set()
-
-    for requirement in requirements:
-        try:
-            extensions = json.loads(requirement.allowed_extensions or "[]")
-        except (json.JSONDecodeError, TypeError):
-            logging.exception(
-                "Invalid allowed_extensions for requirement %s",
-                requirement.name,
-            )
-            continue
-
-        if not isinstance(extensions, list):
-            logging.warning(
-                "allowed_extensions for requirement %s must be a list",
-                requirement.name,
-            )
-            continue
-
-        for item in extensions:
-            extension = str(item).casefold().strip()
-            if extension:
-                allowed_extensions.add(
-                    extension if extension.startswith(".") else f".{extension}"
-                )
-
-    return allowed_extensions
+    return globally_allowed_extensions(requirements)
 
 
 # Root endpoint
@@ -202,13 +208,11 @@ def upload(
     record_committed = False
     try:
         original_filename = _safe_original_filename(file.filename)
-        extension = Path(original_filename).suffix.casefold()
+        extension = supported_upload_extension(original_filename)
         if extension not in get_allowed_extensions(session):
             raise HTTPException(status_code=400, detail="Unsupported file format")
 
-        if extension not in {
-            ".pdf", ".docx", ".doc", ".jpg", ".jpeg", ".png",
-        }:
+        if extension not in SUPPORTED_UPLOAD_EXTENSIONS:
             raise HTTPException(status_code=400, detail="Unsupported file format")
 
         upload_root = UPLOAD_DIR.resolve()
@@ -252,6 +256,7 @@ def upload(
             validate_uploaded_file,
             file_id,
             str(file_path),
+            getattr(app.state, "visual_encoder", None),
         )
 
         return {

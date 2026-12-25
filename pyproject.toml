@@ -17,6 +17,7 @@ dependencies = [
     "sqlmodel>=0.0.50",
     "streamlit>=1.68.0",
     "torch>=2.15.0",
+    "transformers>=5.27.0,<6.0.0",
 ]
 
 [dependency-groups]

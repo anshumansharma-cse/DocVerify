@@ -231,6 +231,13 @@ def _is_strong_identity_evidence(cue_info: dict) -> bool:
     )
 
 
+def _has_strong_category_cues(category: str, cue_info: dict) -> bool:
+    """Return whether a category's explicitly configured strong cues exist."""
+    required = CONTENT_CATEGORIES.get(category, {}).get("strong_evidence_cues", ())
+    matched = set(cue_info.get("matched_cues", ()))
+    return bool(required) and set(required).issubset(matched)
+
+
 def classify_document_content(
     text: str,
     requirement_names: list[str],
@@ -247,6 +254,9 @@ def classify_document_content(
     Identity Proof has an additional category-specific path:
     - Three or more independent identity cues can compensate for low
       semantic similarity caused by noisy OCR.
+
+    Experience certificates can use their configured title plus role cue pair
+    as strong content evidence, subject to the same competing-category check.
 
     Semantic similarity alone never confirms a category.
     """
@@ -388,15 +398,17 @@ def classify_document_content(
             matches=ranked[:3],
         )
 
-    # Identity-specific strong evidence path.
+    # Category-specific strong evidence paths.
     strong_identity_evidence = (
         top_category == "Identity Proof"
         and _is_strong_identity_evidence(top_cues)
     )
+    strong_category_cues = _has_strong_category_cues(top_category, top_cues)
 
     if (
         top_similarity < CONTENT_SIMILARITY_THRESHOLD
         and not strong_identity_evidence
+        and not strong_category_cues
     ):
         return _inconclusive_result(
             reason=(
@@ -409,8 +421,8 @@ def classify_document_content(
             matches=ranked[:3],
         )
 
-    # Strong identity evidence must not silently override a second
-    # independently cue-qualified category.
+    # Strong evidence must not silently override a second independently
+    # cue-qualified category.
     if (
         eligible_competitors
         and margin is not None
@@ -428,15 +440,21 @@ def classify_document_content(
             matches=ranked[:3],
         )
 
-    confirmation_reason = (
-        "Content identified as Identity Proof using strong identity "
-        "document evidence."
-        if strong_identity_evidence
-        else (
+    if strong_identity_evidence:
+        confirmation_reason = (
+            "Content identified as Identity Proof using strong identity "
+            "document evidence."
+        )
+    elif strong_category_cues:
+        confirmation_reason = (
+            f"Content identified as {top_category} using its configured "
+            "strong title and role cues."
+        )
+    else:
+        confirmation_reason = (
             f"Content identified as {top_category} using hybrid "
             "deterministic cues and semantic similarity."
         )
-    )
 
     return {
         "content_detected_type": top_category,

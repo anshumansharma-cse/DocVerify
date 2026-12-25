@@ -8,6 +8,7 @@ from pathlib import Path
 import requests
 import streamlit as st
 from settings import API_URL, DATABASE_PATH
+from frontend_visuals import ranked_visual_candidates
 
 
 # --------------------------------------------------
@@ -534,7 +535,10 @@ else:
                             )
                         suggested_type = details.get("suggested_type")
                         if suggested_type:
-                            st.write("**Suggested category:**", suggested_type)
+                            st.write(
+                                "**Filename suggested category (unconfirmed):**",
+                                suggested_type,
+                            )
                         matches = details.get("matches", [])
                         if matches:
                             st.write("**Top filename matches:**")
@@ -587,6 +591,46 @@ else:
                         "**Validation reason:**",
                         details.get("reason", "Not available"),
                     )
+
+                    visual_info = details.get("visual_validation")
+                    if isinstance(visual_info, dict):
+                        st.markdown("---")
+                        st.write("**Visual validation evidence**")
+                        st.write(
+                            "**Visual analysis status:**",
+                            visual_info.get("visual_status", "not available"),
+                        )
+                        visual_candidates = ranked_visual_candidates(visual_info)
+                        if visual_info.get("visual_executed") and visual_candidates:
+                            top_candidate = visual_candidates[0]
+                            st.write(
+                                "**Suggested visual category (unconfirmed):** "
+                                f"{top_candidate['requirement_name']} "
+                                f"(cosine similarity: {top_candidate['similarity']})"
+                            )
+                            st.write(
+                                "**Visual ranking (cosine similarity; not calibrated confidence):**"
+                            )
+                            for candidate in visual_candidates:
+                                st.write(
+                                    f"- {candidate['requirement_name']}: "
+                                    f"{candidate['similarity']}"
+                                )
+                            margin = visual_info.get("visual_top1_top2_margin")
+                            if margin is not None:
+                                st.write("**Top-two visual margin:**", margin)
+                        reconciliation = details.get("reconciliation")
+                        visual_decision_reason = (
+                            reconciliation.get("explanation")
+                            if isinstance(reconciliation, dict)
+                            else None
+                        )
+                        st.write(
+                            "**Visual decision reason:**",
+                            visual_decision_reason
+                            or visual_info.get("reason")
+                            or "Not available",
+                        )
 
                     content_info = details.get("content_validation")
                     if isinstance(content_info, dict) and content_info.get("executed"):

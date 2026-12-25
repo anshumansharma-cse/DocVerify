@@ -5,6 +5,9 @@ from pathlib import Path
 
 # Explicit filename aliases. These are rule-based, not semantic matches.
 FILENAME_ALIASES = {
+    "Bottle": [
+        "my bottle",
+    ],
     "Resume": [
         "resume",
         "cv",

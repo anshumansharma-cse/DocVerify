@@ -11,6 +11,18 @@ DATABASE_PATH = Path(
 UPLOAD_DIR = Path(
     os.getenv("DOCVERIFY_UPLOAD_DIR", str(BASE_DIR / "storage" / "uploads"))
 ).expanduser().resolve()
+VISUAL_MODEL_DIR = Path(
+    os.getenv(
+        "DOCVERIFY_VISUAL_MODEL_DIR",
+        str(
+            BASE_DIR
+            / "experiments"
+            / "siglip_vision_extraction"
+            / "artifacts"
+            / "vision_encoder"
+        ),
+    )
+).expanduser().resolve()
 API_URL = os.getenv("DOCVERIFY_API_URL", "http://127.0.0.1:8000").rstrip("/")
 TESSERACT_CMD = os.getenv("DOCVERIFY_TESSERACT_CMD")
 OCR_TIMEOUT_SECONDS = int(os.getenv("DOCVERIFY_OCR_TIMEOUT_SECONDS", "60"))

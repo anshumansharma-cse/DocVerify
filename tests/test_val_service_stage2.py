@@ -130,6 +130,35 @@ def _mock_content_classifier(monkeypatch, category: str | None, similarity: floa
     monkeypatch.setattr(val_service, "classify_document_content", _fake_classify)
 
 
+def test_missing_file_persists_invalid(isolated_db, tmp_path):
+    file_path = tmp_path / "missing_resume.pdf"
+    _insert_upload(isolated_db, "missing_file", file_path.name, file_path)
+
+    val_service.validate_uploaded_file("missing_file", str(file_path))
+
+    db_file, val_result = _fetch_latest_result(isolated_db, "missing_file")
+    details = json.loads(val_result.reasons)
+    assert db_file.status == "invalid"
+    assert val_result.decision == "invalid"
+    assert val_result.detected_type is None
+    assert details["reconciliation"]["reason_code"] == "upload_integrity_failure"
+
+
+def test_empty_file_persists_invalid(isolated_db, tmp_path):
+    file_path = tmp_path / "empty_resume.pdf"
+    file_path.write_bytes(b"")
+    _insert_upload(isolated_db, "empty_file", file_path.name, file_path)
+
+    val_service.validate_uploaded_file("empty_file", str(file_path))
+
+    db_file, val_result = _fetch_latest_result(isolated_db, "empty_file")
+    details = json.loads(val_result.reasons)
+    assert db_file.status == "invalid"
+    assert val_result.decision == "invalid"
+    assert val_result.detected_type is None
+    assert details["reconciliation"]["reason_code"] == "upload_integrity_failure"
+
+
 def test_noc_pdf_runs_the_same_extraction_and_content_pipeline(
     isolated_db, tmp_path, monkeypatch
 ):
@@ -358,7 +387,7 @@ def test_conflicting_filename_aliases_do_not_override_content_mismatch(
     assert details["content_validation"]["content_detected_type"] == "Resume"
 
 
-def test_content_mismatch_overrides_category_extension_invalid(
+def test_content_mismatch_and_disallowed_extension_remains_invalid(
     isolated_db, tmp_path, monkeypatch
 ):
     file_path = tmp_path / "Marksheet.docx"
@@ -380,8 +409,8 @@ def test_content_mismatch_overrides_category_extension_invalid(
     db_file, val_result = _fetch_latest_result(isolated_db, "mark_docx_mismatch")
     details = json.loads(val_result.reasons)
 
-    assert db_file.status == "needs_review"
-    assert val_result.decision == "needs_review"
+    assert db_file.status == "invalid"
+    assert val_result.decision == "invalid"
     assert val_result.detected_type is None
     assert details["content_validation"]["content_detected_type"] == "Resume"
 

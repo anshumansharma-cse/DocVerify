@@ -256,5 +256,9 @@ CONTENT_CATEGORIES: dict[str, dict] = {
             ),
         ],
         "min_cues": 2,
+        # These two independent cues together provide strong category evidence
+        # for a completion certificate even when the semantic score is just
+        # below the general content threshold.
+        "strong_evidence_cues": ["experience_title", "role_context"],
     },
 }

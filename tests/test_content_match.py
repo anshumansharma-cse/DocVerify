@@ -168,6 +168,35 @@ def test_below_threshold_returns_needs_review(monkeypatch):
     assert result["decision_hint"] == "needs_review"
 
 
+def test_internship_title_and_role_cues_confirm_slightly_low_similarity(monkeypatch):
+    class _InternshipModel:
+        def encode(self, texts, convert_to_tensor=True, normalize_embeddings=True):
+            def vector(text):
+                if text.startswith("INTERNSHIP COMPLETION CERTIFICATE"):
+                    return [1.0, 0.0, 0.0]
+                if "internship" in text.lower():
+                    return [0.34, (1 - 0.34**2) ** 0.5, 0.0]
+                return [0.0, 1.0, 0.0]
+
+            if isinstance(texts, str):
+                return torch.tensor(vector(texts), dtype=torch.float32)
+            return torch.tensor([vector(text) for text in texts], dtype=torch.float32)
+
+    content_match.get_content_category_embeddings.cache_clear()
+    monkeypatch.setattr(content_match, "get_model", lambda: _InternshipModel())
+    text = (
+        "INTERNSHIP COMPLETION CERTIFICATE. This certifies the person's "
+        "work. Backend Engineering Intern."
+    )
+
+    result = content_match.classify_document_content(text, REQUIREMENTS)
+
+    assert result["content_detected_type"] == "Experience / Internship Certificate"
+    assert result["content_similarity"] == 0.34
+    assert set(result["matched_cues"]) == {"experience_title", "role_context"}
+    assert result["decision_hint"] == "matched"
+
+
 def test_unconfigured_category_returns_needs_review(monkeypatch):
     _setup_fake_model(
         monkeypatch,

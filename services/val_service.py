@@ -13,7 +13,18 @@ from services.document_reader import read_document
 from services.filename_match import find_filename_categories, match_filename
 from services.requirement_evaluator import evaluate_requirements
 from services.requirement_registry import get_requirement_schema, get_schema_lookup_status
+from services.evidence_reconciliation import (
+    EvidenceRecord,
+    ReconciliationInput,
+    reconcile_evidence,
+)
+from services.requirement_routing import (
+    normalize_extension,
+    requirement_routing,
+)
 from services.semantic_match import match_filename_semantically
+from services.visual_match_service import VisualMatchService
+from services.visual_categories import get_visual_category_names
 
 
 logger = logging.getLogger(__name__)
@@ -21,27 +32,15 @@ logger = logging.getLogger(__name__)
 
 def get_allowed_extensions(requirement: Requirement) -> list[str]:
     """Read and normalise allowed extensions from the database."""
-
-    try:
-        extensions = json.loads(
-            requirement.allowed_extensions or "[]"
-        )
-
-        if not isinstance(extensions, list):
-            return []
-
-        return [
-            ext if ext.startswith(".") else f".{ext}"
-            for item in extensions
-            if (ext := str(item).casefold().strip())
-        ]
-
-    except (json.JSONDecodeError, TypeError):
-        logger.exception(
-            "Invalid allowed_extensions for %s",
+    routing = requirement_routing(requirement)
+    if not routing.valid:
+        logger.warning(
+            "Invalid allowed_extensions for requirement %s: %s",
             requirement.name,
+            routing.error,
         )
         return []
+    return list(routing.extensions)
 
 
 def find_requirement(
@@ -89,74 +88,20 @@ def _persist_result(
     session.add(result)
 
 
-def _reconcile_stage1_and_stage2(
-    stage1_detected_type: str | None,
-    stage1_decision: str,
-    stage1_reason: str,
-    content_result: dict,
-) -> tuple[str | None, str, str]:
-    """Conservatively reconcile Stage 1 (filename) and Stage 2A (content) signals."""
-    content_detected = content_result.get("content_detected_type")
-    content_reason = content_result.get("reason", "")
-
-    if stage1_detected_type is not None:
-        if content_detected == stage1_detected_type and stage1_decision == "matched":
-            return (
-                stage1_detected_type,
-                "matched",
-                f"{stage1_reason} Content confirmed {content_detected}.",
-            )
-
-        if content_detected is not None and content_detected != stage1_detected_type:
-            return (
-                None,
-                "needs_review",
-                (
-                    f"Filename matched {stage1_detected_type}, but document content "
-                    f"identified {content_detected}. Manual review required."
-                ),
-            )
-
-        if stage1_decision == "needs_review":
-            return None, "needs_review", stage1_reason
-
-        return (
-            None,
-            "needs_review",
-            (
-                f"Filename matched {stage1_detected_type}, but content identification "
-                f"was inconclusive ({content_reason}). Manual review required."
-            ),
-        )
-
-    if content_detected is not None:
-        return (
-            None,
-            "needs_review",
-            (
-                f"Content identified {content_detected}, but filename did not "
-                "establish the category. Manual review required."
-            ),
-        )
-
-    return (
-        None,
-        "needs_review",
-        stage1_reason
-        or "Unable to identify a document category from filename or content. Manual review required.",
-    )
-
-
-def validate_uploaded_file(file_id: str, file_path: str):
+def validate_uploaded_file(
+    file_id: str,
+    file_path: str,
+    visual_encoder: object | None = None,
+):
     """
-    Two-stage document validation (Stage 1 filename + Stage 2A content identification).
+    Route uploads and persist one decision from the shared evidence reconciler.
 
     1. Check file integrity.
     2. Attempt rule-based filename matching.
     3. If inconclusive, attempt semantic filename matching.
     4. Validate the identified filename category's allowed extension.
-    5. Run Phase 2A extraction and content identification uniformly for all files.
-    6. Reconcile filename and content signals conservatively and save the result.
+    5. Run only the providers for the selected route.
+    6. Reconcile the generated evidence and persist its authoritative result.
     """
 
     logger.info("Starting validation: %s", file_id)
@@ -179,12 +124,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
             path = Path(file_path)
 
-            extension = (
-                db_file.extension or path.suffix
-            ).casefold().strip()
-
-            if extension and not extension.startswith("."):
-                extension = f".{extension}"
+            extension = normalize_extension(db_file.extension or path.suffix)
 
             detected_type = None
             suggested_type = None
@@ -195,9 +135,16 @@ def validate_uploaded_file(file_id: str, file_path: str):
             similarity = None
             matches = []
             allowed_extensions = []
+            extension_allowlist_usable = None
+            routing_configuration = None
+            validation_route = "unresolved"
+            extension_allowed = None
             content_validation = None
             requirement_evaluation = None
             doc_info = None
+            visual_validation = None
+            content_result = {}
+            integrity_error = None
 
             decision = "needs_review"
             reason = ""
@@ -207,6 +154,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
                 decision = "invalid"
                 reason = "Uploaded file is missing."
+                integrity_error = reason
                 requirement_evaluation = {
                     "error": "File integrity check failed: file missing.",
                 }
@@ -215,6 +163,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
 
                 decision = "invalid"
                 reason = "Uploaded file is empty."
+                integrity_error = reason
                 requirement_evaluation = {
                     "error": "File integrity check failed: file empty.",
                 }
@@ -231,10 +180,8 @@ def validate_uploaded_file(file_id: str, file_path: str):
                     for requirement in requirements
                 ]
 
-                # 4. Every category, including NOC, follows the same pipeline.
-                # Filename matching identifies/suggests a category; it never
-                # bypasses document extraction or content-based validation.
-                # 4. First attempt: rule-based filename matching.
+                # NOC follows the same document path as every other document
+                # requirement; filename evidence alone never accepts it.
                 detected_type, matched_alias = match_filename(
                     db_file.original_filename,
                     requirement_names,
@@ -332,7 +279,6 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         }
 
                 stage1_detected_type = detected_type
-                stage1_decision = decision
                 stage1_reason = reason
 
                 # 6. Category-specific extension validation.
@@ -360,12 +306,17 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         }
 
                     else:
-
-                        allowed_extensions = get_allowed_extensions(
-                            requirement
+                        routing_configuration = requirement_routing(requirement)
+                        allowed_extensions = list(routing_configuration.extensions)
+                        extension_allowlist_usable = routing_configuration.valid
+                        validation_route = routing_configuration.route
+                        extension_allowed = (
+                            extension in routing_configuration.extensions
+                            if routing_configuration.valid
+                            else None
                         )
 
-                        if not allowed_extensions:
+                        if not routing_configuration.valid:
 
                             decision = "needs_review"
 
@@ -378,7 +329,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 "error": f"No valid extension allowlist for {requirement.name}.",
                             }
 
-                        elif extension not in allowed_extensions:
+                        elif not extension_allowed:
 
                             decision = "invalid"
 
@@ -411,9 +362,24 @@ def validate_uploaded_file(file_id: str, file_path: str):
                     )
 
                     if requirement is not None:
-                        allowed_extensions = get_allowed_extensions(
-                            requirement
-                        )
+                        suggested_routing = requirement_routing(requirement)
+                        allowed_extensions = list(suggested_routing.extensions)
+                        if detected_type is None:
+                            validation_route = suggested_routing.route
+
+                if (
+                    detected_type is None
+                    and suggested_type is None
+                    and validation_route == "unresolved"
+                ):
+                    applicable_routes = {
+                        configuration.route
+                        for item in requirements
+                        if (configuration := requirement_routing(item)).valid
+                        and extension in configuration.extensions
+                    }
+                    if applicable_routes == {"document"}:
+                        validation_route = "document"
 
                 elif not reason:
 
@@ -427,10 +393,30 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         "error": "No document category identified from filename.",
                     }
 
-                # 7. Phase 2A: Content-based document identification.
-                # Run on intact files with an identified category even when
-                # its extension is invalid, so conflicting content can require review.
-                if decision != "invalid" or stage1_detected_type is not None:
+                # The filename resolves the target, but only the image and
+                # eligible requirement names are passed to SigLIP.
+                if (
+                    validation_route == "visual_only"
+                    and extension_allowed is True
+                    and detected_type is not None
+                ):
+                    identified_requirement = find_requirement(requirements, detected_type)
+                    if identified_requirement is not None:
+                        visual_match_names = get_visual_category_names(requirements)
+                        visual_validation = VisualMatchService(
+                            visual_encoder=visual_encoder,
+                        ).evaluate(
+                            image=path,
+                            eligible_requirement_names=visual_match_names,
+                            target_requirement_name=identified_requirement.name,
+                        )
+
+                # Document routes retain extraction/content classification.
+                # A visual-only route never enters this block.
+                if (
+                    validation_route == "document"
+                    and (decision != "invalid" or stage1_detected_type is not None)
+                ):
                     doc_info = read_document(str(path))
                     extraction_status = doc_info.get("status", "unreadable")
                     extracted_text = doc_info.get("text", "")
@@ -454,32 +440,11 @@ def validate_uploaded_file(file_id: str, file_path: str):
                                 "matched_cues": [],
                                 "matches": [],
                                 "reason": "Content identification could not be completed.",
+                                "error": True,
                             }
                             requirement_evaluation = {
                                 "error": "Content identification failed.",
                             }
-
-                        content_detected_type = content_result.get(
-                            "content_detected_type"
-                        )
-                        if decision != "invalid" or (
-                            stage1_detected_type is not None
-                            and content_detected_type is not None
-                            and content_detected_type != stage1_detected_type
-                        ):
-                            detected_type, decision, reason = _reconcile_stage1_and_stage2(
-                                stage1_detected_type=stage1_detected_type,
-                                stage1_decision=stage1_decision,
-                                stage1_reason=stage1_reason,
-                                content_result=content_result,
-                            )
-                        if extraction_status != "ok" and decision != "invalid":
-                            detected_type = None
-                            decision = "needs_review"
-                            reason = (
-                                doc_info.get("error")
-                                or "Document extraction was incomplete or uncertain; manual review is required."
-                            )
                     else:
                         content_result = {
                             "content_detected_type": None,
@@ -491,10 +456,6 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "matches": [],
                             "reason": doc_info.get("error") or "No readable document text was extracted.",
                         }
-                        if decision != "invalid":
-                            detected_type = None
-                            decision = "needs_review"
-                            reason = content_result["reason"]
                         requirement_evaluation = {
                             "error": f"Content extraction status: {extraction_status}.",
                         }
@@ -521,10 +482,79 @@ def validate_uploaded_file(file_id: str, file_path: str):
                         "content_matches": content_result.get("matches", []),
                         "content_reason": content_result.get("reason"),
                     }
-                    if extraction_status == "extraction_failed" and decision != "invalid":
-                        detected_type = None
-                        decision = "processing_failed"
-                        reason = "Document extraction failed unexpectedly."
+
+                if content_result.get("error"):
+                    content_availability = "error"
+                elif content_result.get("content_detected_type"):
+                    content_availability = "available"
+                elif content_validation is not None:
+                    content_availability = "inconclusive"
+                else:
+                    content_availability = "not_run"
+
+                if validation_route == "visual_only":
+                    if (
+                        visual_validation is not None
+                        and visual_validation.get("visual_status") == "evaluated"
+                    ):
+                        visual_availability = "available"
+                    elif visual_validation is not None:
+                        visual_availability = "unavailable"
+                    else:
+                        visual_availability = "not_run"
+                else:
+                    visual_availability = "not_applicable"
+
+                reconciliation = reconcile_evidence(
+                    ReconciliationInput(
+                        target_requirement=stage1_detected_type,
+                        route=validation_route,
+                        configuration_valid=extension_allowlist_usable is not False,
+                        extension_allowed=extension_allowed,
+                        filename=EvidenceRecord(
+                            availability=(
+                                "available"
+                                if stage1_detected_type is not None
+                                else "inconclusive"
+                            ),
+                            category=stage1_detected_type,
+                            reason=stage1_reason,
+                            details={
+                                "method": validation_method,
+                                "matched_alias": matched_alias,
+                                "similarity": similarity,
+                                "matches": matches,
+                            },
+                        ),
+                        content=EvidenceRecord(
+                            availability=content_availability,
+                            category=content_result.get("content_detected_type"),
+                            reason=content_result.get("reason"),
+                            details=content_result,
+                        ),
+                        extraction_status=(
+                            doc_info.get("status") if doc_info is not None else None
+                        ),
+                        visual=EvidenceRecord(
+                            availability=visual_availability,
+                            category=(
+                                visual_validation.get("visual_detected_type")
+                                if visual_validation
+                                else None
+                            ),
+                            reason=(
+                                visual_validation.get("reason")
+                                if visual_validation
+                                else None
+                            ),
+                            details=visual_validation,
+                        ),
+                        integrity_error=integrity_error,
+                    )
+                )
+                detected_type = reconciliation.detected_type
+                decision = reconciliation.decision
+                reason = reconciliation.explanation
 
                 # 8. Requirement schema diagnostics (Phase 2C is OUT OF SCOPE
                 # for the validation decision).
@@ -534,7 +564,12 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 # `matched` regardless of whether a requirement schema exists,
                 # is in draft, or is disabled. Only non-blocking diagnostic
                 # metadata is recorded here for the frontend.
-                if detected_type is not None and decision != "invalid":
+                if (
+                    validation_route == "document"
+                    and doc_info is not None
+                    and detected_type is not None
+                    and decision != "invalid"
+                ):
                     schema_lookup = get_schema_lookup_status(detected_type)
 
                     if schema_lookup["eligible_for_evaluation"]:
@@ -568,6 +603,24 @@ def validate_uploaded_file(file_id: str, file_path: str):
                             "schema_lookup": schema_lookup,
                             "category": detected_type,
                         }
+            if integrity_error is not None:
+                reconciliation = reconcile_evidence(
+                    ReconciliationInput(
+                        target_requirement=None,
+                        route="unresolved",
+                        configuration_valid=True,
+                        extension_allowed=None,
+                        filename=EvidenceRecord("not_run"),
+                        content=EvidenceRecord("not_run"),
+                        extraction_status=None,
+                        visual=EvidenceRecord("not_run"),
+                        integrity_error=integrity_error,
+                    )
+                )
+                detected_type = reconciliation.detected_type
+                decision = reconciliation.decision
+                reason = reconciliation.explanation
+
             # 9. Save validation details.
             validation_details = {
                 "validation_method": validation_method,
@@ -578,6 +631,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 "similarity": similarity,
                 "matches": matches,
                 "reason": reason,
+                "reconciliation": reconciliation.to_dict(),
                 "extraction": (
                     {
                         "method": doc_info.get("method"),
@@ -592,6 +646,7 @@ def validate_uploaded_file(file_id: str, file_path: str):
                 ),
                 "content_validation": content_validation,
                 "requirement_evaluation": requirement_evaluation,
+                "visual_validation": visual_validation,
             }
 
             _persist_result(
